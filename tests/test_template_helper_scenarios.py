@@ -1,5 +1,6 @@
 """Сценарные проверки помощника на реальном порядке и плане вывода."""
 import copy
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -392,17 +393,22 @@ class TemplateHelperScenarioTests(unittest.TestCase):
                          ("Книга 1-01-06.m4b", "Книга 2-07-12.m4b"))
 
     def test_source_helper_keeps_physical_subgroups_and_shows_full_details(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        temp_root = Path(temp_dir.name).resolve()
+        physical_book = temp_root / "physical-book"
+        helper_output = temp_root / "helper-output"
         app = studio.TTSApp.__new__(studio.TTSApp)
         app.config = {
-            "input_dir": "/tmp/physical-book",
-            "output_dir": "/tmp/helper-output",
+            "input_dir": str(physical_book),
+            "output_dir": str(helper_output),
             "source_book_name": "Книга",
             "synthesis_m4b_template": "",
             "include_subdirs": True,
             "synthesis_m4b_preserve_physical_groups": True,
         }
         app._source_path_by_id = {
-            f"Том {volume}/{chapter:02d}.txt": f"/tmp/physical-book/Том {volume}/{chapter:02d}.txt"
+            f"Том {volume}/{chapter:02d}.txt": str(physical_book / f"Том {volume}" / f"{chapter:02d}.txt")
             for volume in ("01", "02")
             for chapter in range(1, 5)
         }
@@ -443,9 +449,17 @@ class TemplateHelperScenarioTests(unittest.TestCase):
         )
         rows = studio.template_helper_full_preview_rows("m4b_part", "", data)
         self.assertEqual(len(rows), 4)
-        self.assertEqual(rows[0]["result"], "Том 01-1.m4b")
+        groups = ("Том 01-1", "Том 01-2", "Том 02-1", "Том 02-2")
+        self.assertEqual(tuple(row["result"] for row in rows), tuple(f"{group}.m4b" for group in groups))
         self.assertIn("TXT в части: 2", rows[0]["detail"])
-        self.assertIn("Том 01/01.txt", rows[0]["detail"])
+        expected_sources = [
+            tuple(str(physical_book / f"Том {volume}" / f"{chapter:02d}.txt") for chapter in chapters)
+            for volume, chapters in (("01", (1, 2)), ("01", (3, 4)), ("02", (1, 2)), ("02", (3, 4)))
+        ]
+        for row, expected_paths in zip(rows, expected_sources):
+            detail_lines = row["detail"].splitlines()
+            source_start = detail_lines.index("Исходники:") + 1
+            self.assertEqual(detail_lines[source_start:], list(expected_paths))
 
         app.config["synthesis_m4b_preserve_physical_groups"] = False
         flat = app._template_helper_source_preview_data(

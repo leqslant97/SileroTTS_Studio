@@ -1,7 +1,6 @@
 """Повторная запись точных таймкодов сохраняет аудио и не обращается к синтезу."""
 
 import copy
-import hashlib
 import json
 import os
 import tempfile
@@ -10,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from test_regressions import studio
+from test_regressions import audio_file_snapshot, studio
 import test_source_group_runtime as runtime
 
 
@@ -36,7 +35,7 @@ class TimecodeRefreshTests(unittest.TestCase):
 
     def test_deleted_txt_and_new_templates_reuse_exact_boundaries_and_preserve_audio(self):
         self.publish()
-        before = self.audio.stat(), hashlib.sha256(self.audio.read_bytes()).hexdigest()
+        before = audio_file_snapshot(self.audio)
         studio.timecode_output_path(self.audio, self.options).unlink()
         changed = dict(self.options, line_template="{index:03d} {start:seconds} {end:seconds} {title}",
                        filename_template="{audio_stem}-оглавление", output_dir=str(self.root / "txt"))
@@ -44,7 +43,7 @@ class TimecodeRefreshTests(unittest.TestCase):
             result = studio.refresh_timecodes_file(self.audio, changed)
         self.assertNotIn("error", result)
         self.assertEqual(result["path"].read_text().splitlines()[1], "002 22.125 55.375 Первая глава")
-        self.assertEqual(before, (self.audio.stat(), hashlib.sha256(self.audio.read_bytes()).hexdigest()))
+        self.assertEqual(before, audio_file_snapshot(self.audio))
 
     def test_identical_txt_is_not_replaced(self):
         self.publish()
@@ -138,12 +137,14 @@ class TimecodeRefreshTests(unittest.TestCase):
             studio._publish_timecodes(record["path"], self.timeline, self.options)
             record["timecode_path"].unlink()
         case.processor.process_text_file.side_effect = AssertionError("collecting speech forbidden")
-        before = {r["path"]: r["path"].stat() for r in case.records}
+        before = {r["path"]: audio_file_snapshot(r["path"]) for r in case.records}
         case.run_queue()
         case.processor.process_text_file.assert_not_called()
         self.assertEqual(case.encoded, [])
         self.assertTrue(all(r["timecode_path"].is_file() for r in case.records))
-        self.assertEqual(before, {r["path"]: r["path"].stat() for r in case.records})
+        for path, snapshot in before.items():
+            with self.subTest(path=path):
+                self.assertEqual(snapshot, audio_file_snapshot(path))
 
     def test_txt_error_during_skip_keeps_audio_and_does_not_collect_speech(self):
         case = runtime.SourceGroupOutputRuntimeTests("runTest")

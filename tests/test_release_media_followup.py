@@ -81,6 +81,57 @@ class BookParserBoundaryTests(unittest.TestCase):
             studio.BookExtractor.extract_fb2(path)
 
     def test_fb2_resource_limit_never_publishes_partial_book(self):
+        from contextlib import ExitStack
+        from lxml import etree
+
+        path = self.root / "nested.fb2"
+        path.write_text(
+            "<FictionBook><body><p>Before.</p><section><p>Middle.</p></section>"
+            "<p>After.</p></body></FictionBook>", encoding="utf-8",
+        )
+        output = self.root / "output"
+        output.mkdir()
+        sentinel = output / "kept.txt"
+        sentinel.write_text("keep", encoding="utf-8")
+        partial_xml = b"<FictionBook><body><p>Before.</p></body></FictionBook>"
+        partial_root = etree.fromstring(partial_xml)
+        parse_soup = studio.BeautifulSoup
+        # Моделируем усечение обычной книги, не полагаясь на предел конкретного libxml2.
+        for stage in ("tree", "soup"):
+            for error_type, message in (
+                (etree.ErrorTypes.ERR_RESOURCE_LIMIT, "Resource limit exceeded"),
+                (etree.ErrorTypes.ERR_INTERNAL_ERROR,
+                 "Excessive depth in document: use XML_PARSE_HUGE option"),
+                (etree.ErrorTypes.ERR_INTERNAL_ERROR, "internal error: Huge input lookup"),
+            ):
+                with self.subTest(stage=stage, message=message), ExitStack() as stack:
+                    errors = [mock.Mock(type=error_type, message=message)]
+                    partial_soup = parse_soup(partial_xml, "xml")
+                    if stage == "tree":
+                        stack.enter_context(mock.patch.object(
+                            etree, "XMLParser", return_value=mock.Mock(error_log=errors),
+                        ))
+                        stack.enter_context(mock.patch.object(
+                            etree, "fromstring", return_value=partial_root,
+                        ))
+                        parse = stack.enter_context(mock.patch.object(
+                            studio, "BeautifulSoup", return_value=partial_soup,
+                        ))
+                    else:
+                        partial_soup.builder.parser = mock.Mock(feed_error_log=errors)
+                        stack.enter_context(mock.patch.object(
+                            studio, "BeautifulSoup", return_value=partial_soup,
+                        ))
+                    with self.assertLogs(level="ERROR"):
+                        result = studio.BookExtractor.import_files([path], output, "{num}")
+                    self.assertIsNotNone(result[0]["error"])
+                    self.assertEqual(result[0]["saved_files"], [])
+                    self.assertEqual(list(output.iterdir()), [sentinel])
+                    self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+                    if stage == "tree":
+                        parse.assert_not_called()
+
+    def test_fb2_nested_book_is_complete_or_not_published(self):
         path = self.root / "nested.fb2"
         path.write_text(
             "<FictionBook><body><p>Before.</p>" + "<section>" * 260
@@ -92,10 +143,56 @@ class BookParserBoundaryTests(unittest.TestCase):
         sentinel = output / "kept.txt"
         sentinel.write_text("keep", encoding="utf-8")
         result = studio.BookExtractor.import_files([path], output, "{num}")
-        self.assertIsNotNone(result[0]["error"])
-        self.assertEqual(result[0]["saved_files"], [])
-        self.assertEqual(list(output.iterdir()), [sentinel])
+        if result[0]["error"] is None:
+            self.assertEqual("\n".join(
+                (output / name).read_text(encoding="utf-8")
+                for name in result[0]["saved_files"]
+            ), "Before.\nDeep text.\nAfter.")
+        else:
+            self.assertEqual(result[0]["saved_files"], [])
+            self.assertEqual(list(output.iterdir()), [sentinel])
         self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+
+    def test_fb2_complete_parse_imports_all_text(self):
+        path = self.root / "complete.fb2"
+        path.write_text(
+            "<FictionBook><body><p>Before.</p><section><section><p>Middle.</p>"
+            "</section></section><p>After.</p></body></FictionBook>", encoding="utf-8",
+        )
+        output = self.root / "output"
+        result = studio.BookExtractor.import_files([path], output, "{num}")
+        self.assertIsNone(result[0]["error"])
+        self.assertEqual(len(result[0]["saved_files"]), 3)
+        self.assertEqual("\n".join(
+            (output / name).read_text(encoding="utf-8")
+            for name in result[0]["saved_files"]
+        ), "Before.\nMiddle.\nAfter.")
+
+    def test_fb2_recoverable_markup_keeps_all_text(self):
+        path = self.root / "repairable.fb2"
+        path.write_text(
+            "<FictionBook><body><p>First.</p><p>Last.</body></FictionBook>",
+            encoding="utf-8",
+        )
+        self.assertEqual(studio.BookExtractor.extract_fb2(path), (
+            [("Книга", "First.\nLast.")], "",
+        ))
+
+    def test_fb2_recovered_internal_markup_error_does_not_discard_full_book(self):
+        from lxml import etree
+
+        path = self.root / "recovered.fb2"
+        raw = b"<FictionBook><body><p>First.</p><p>Last.</p></body></FictionBook>"
+        path.write_bytes(raw)
+        root = etree.fromstring(raw)
+        error = mock.Mock(type=etree.ErrorTypes.ERR_INTERNAL_ERROR,
+                          message="xmlParseStartTag: problem parsing attributes")
+        with (mock.patch.object(etree, "XMLParser",
+                                return_value=mock.Mock(error_log=[error])),
+              mock.patch.object(etree, "fromstring", return_value=root)):
+            self.assertEqual(studio.BookExtractor.extract_fb2(path), (
+                [("Книга", "First.\nLast.")], "",
+            ))
 
     def test_fb2_cp1251_keeps_text_author_and_ignores_binary(self):
         from lxml import etree
@@ -308,7 +405,7 @@ class LocalFfmpegBoundaryTests(unittest.TestCase):
         metadata.write_text(studio.build_ffmetadata_chapters(
             [{"title": "Глава\nвторая", "start": 0.0, "end": .1}],
             metadata={"title": "A\\B=;#\r\nСледующая строка", "my=key;#": "one\ntwo"},
-        ), encoding="utf-8")
+        ), encoding="utf-8", newline="\n")
         data = self.probe(metadata)
         self.assertEqual(data["format"]["tags"]["title"], "A\\B=;#\nСледующая строка")
         self.assertEqual(data["format"]["tags"]["my=key;#"], "one\ntwo")
@@ -408,11 +505,12 @@ class LocalFfmpegBoundaryTests(unittest.TestCase):
             return snapshot
 
         m4b = self.root / "book.m4b"
+        chapter_title = "Глава\nвторая"
         with mock.patch.object(studio, "_snapshot_export_cover", side_effect=snapshot_then_remove_selected_file):
-            studio._export_m4b_ffmpeg([source], m4b, chapters=[("Глава", .1)],
+            studio._export_m4b_ffmpeg([source], m4b, chapters=[(chapter_title, .1)],
                                       tags={"title": "Книга"}, cover=cover)
         data = self.probe(m4b)
-        self.assertEqual(data["chapters"][0]["tags"]["title"], "Глава")
+        self.assertEqual(data["chapters"][0]["tags"]["title"], chapter_title)
         self.assertEqual(data["format"]["tags"]["title"], "Книга")
         self.assertTrue(any(stream.get("disposition", {}).get("attached_pic")
                             for stream in data["streams"]))

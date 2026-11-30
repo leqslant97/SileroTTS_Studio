@@ -38,6 +38,12 @@ def load_studio_module():
 studio = load_studio_module()
 
 
+def audio_file_snapshot(path):
+    """Чтение может обновить atime даже у неизменённого аудиофайла."""
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_mtime_ns, path.read_bytes()
+
+
 def fake_ogg_first_page(codec_packet, *, trailing=b""):
     """Создаёт минимальную первую страницу Ogg для тестов заголовков."""
     if len(codec_packet) > 254:
