@@ -33,6 +33,8 @@ import queue
 import concurrent.futures
 import warnings
 import string
+import stat
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -153,7 +155,7 @@ from collections import Counter, deque
 from collections.abc import Mapping
 from razdel import sentenize
 
-APP_VERSION = "1.6.3"
+APP_VERSION = "1.7.0"
 # Нулевая третья компонента опускается только в публичном имени базового
 # релиза; у исправительных релизов сохраняются все три компонента.
 _APP_VERSION_PARTS = APP_VERSION.split(".")
@@ -327,8 +329,8 @@ CACHE_OPERATION_LABELS = {
     "backend_switch": "смена формата индекса",
 }
 
-# Кэш хранит речевые фрагменты и паузы в Ogg/Opus. Перекодирование старого
-# Vorbis-кэша запускается только отдельной явной командой.
+# Новая речь и паузы сохраняются в Ogg/Opus. Старый Vorbis-кэш
+# перекодируется при использовании либо отдельной массовой командой.
 CACHE_AUDIO_CODEC = "opus"
 CACHE_AUDIO_FFMPEG_CODEC = "libopus"
 CACHE_AUDIO_BITRATE = "48k"
@@ -365,9 +367,32 @@ def contains_synthesizable_text(value):
     return bool(_SILERO_SUPPORTED_TEXT_PATTERN.search(str(value or "")))
 
 
-def _log_text_preview(value, limit=180):
-    """Возвращает однострочное безопасное превью текста для журнала."""
-    return " ".join(str(value or "").split())[:limit]
+def _log_text_preview(value, limit=180, *, api_token=None):
+    """Скрывает секреты до сокращения текста для журнала."""
+    return " ".join(_redact_api_token(value or "", api_token).split())[:limit]
+
+
+def _redact_api_token(value, api_token):
+    """Скрывает токен и учётные данные URL в диагностике."""
+    text = str(value)
+    text = re.sub(r"(https?://)[^/?#@\s]+@", r"\1[REDACTED]@", text, flags=re.IGNORECASE)
+    token = str(api_token or "")
+    if token:
+        variants = {
+            token,
+            token.strip(),
+            urllib.parse.quote(token, safe=""),
+            urllib.parse.quote_plus(token, safe=""),
+            json.dumps(token, ensure_ascii=False)[1:-1],
+            json.dumps(token, ensure_ascii=True)[1:-1],
+        }
+        variants.discard("")
+        for variant in sorted(variants, key=len, reverse=True):
+            if variant == token:
+                text = text.replace(variant, "[REDACTED]")
+            else:
+                text = re.sub(re.escape(variant), "[REDACTED]", text, flags=re.IGNORECASE)
+    return text
 
 
 def strip_leading_text_bom(value):
@@ -1671,12 +1696,12 @@ def source_text_character_count(text):
 
 
 def estimate_text_duration_seconds(text, chars_per_minute=900):
-    """Оценивает длительность озвучки TXT по числу символов.
+    """Даёт простую оценку TXT по числу исходных символов.
 
-    До синтеза у Studio нет фактической длительности аудио, поэтому этот
-    ориентир нужен только для предварительного разбиения частей M4B.
-    Пробелы и переносы строк тоже считаются. Оценка остаётся простой и стабильной,
-    но не предсказывает точный темп конкретного голоса.
+    Функция используется помощником таймкодов, где до синтеза нет измеренной
+    шкалы аудио. План групп M4B использует отдельную статистику после подготовки
+    текста: она учитывает правила синтеза и явные паузы. Здесь пробелы и переносы
+    строк тоже считаются, а темп конкретного голоса не предсказывается.
     """
     try:
         rate = float(chars_per_minute)
@@ -1685,6 +1710,52 @@ def estimate_text_duration_seconds(text, chars_per_minute=900):
     if not math.isfinite(rate) or rate <= 0:
         raise ValueError("скорость должна быть больше нуля")
     return source_text_character_count(text) / rate * 60.0
+
+
+def source_duration_estimation_signature(config, glossary_data=None):
+    """Возвращает подпись правил предварительной оценки TXT.
+
+    Подпись намеренно не включает скорость символов в минуту: её изменение
+    пересчитывает секунды из уже сохранённой статистики. Подготовка текста,
+    режим и явные паузы меняют саму статистику и требуют нового разбора.
+    """
+    config = config or {}
+    keys = (
+        "synthesis_mode", "text_is_prepared", "normalizer_enabled",
+        "normalizer_mode", "normalizer_options", "glossary_enabled",
+        "auto_plus",
+        "auto_abbreviations", "auto_short_words", "separator_symbols",
+        "pause_file_start", "pause_file_end", "pause_sentence",
+        "pause_paragraph", "pause_speech", "pause_colon", "pause_separator",
+    )
+    values = {
+        key: config.get(key, DEFAULT_CONFIG.get(key))
+        for key in keys
+    }
+    prepared_text = _config_bool(
+        values.get("text_is_prepared", False), default=False
+    )
+    if prepared_text:
+        # Внешний редактор уже подготовил текст: эти правила не вызываются
+        # процессором и не должны заставлять перечитывать очередь.
+        for key in (
+            "normalizer_enabled", "normalizer_mode", "normalizer_options",
+            "glossary_enabled", "auto_plus", "auto_abbreviations",
+            "auto_short_words",
+        ):
+            values[key] = None
+        values["glossary_data"] = empty_glossary_data()
+    elif _config_bool(values.get("glossary_enabled", True), default=True):
+        try:
+            values["glossary_data"] = canonicalize_glossary_data(
+                glossary_data or empty_glossary_data()
+            )
+        except (TypeError, ValueError):
+            values["glossary_data"] = repr(glossary_data)
+    else:
+        values["glossary_data"] = empty_glossary_data()
+    payload = json.dumps(values, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def split_estimated_source_file_ids(
@@ -1776,6 +1847,226 @@ def split_estimated_source_file_ids(
     return groups
 
 
+def _source_group_record_snapshots(records):
+    """Копирует записи групп и приводит их состав к единому формату."""
+    if isinstance(records, dict):
+        values = (
+            dict(group, id=group_id)
+            for group_id, group in records.items()
+            if isinstance(group, dict)
+        )
+    else:
+        values = records or ()
+    result = []
+    for raw_group in values:
+        group = copy.deepcopy(raw_group) if isinstance(raw_group, dict) else {}
+        members = (
+            group.get("file_ids") or group.get("ids") or group.get("files") or ()
+            if isinstance(raw_group, dict)
+            else raw_group or ()
+        )
+        group["file_ids"] = tuple(str(value) for value in members)
+        result.append(group)
+    return tuple(result)
+
+
+def _source_group_origin_id(file_ids, name):
+    """Задаёт устойчивый идентификатор ручной базы по её имени и составу."""
+    payload = json.dumps([str(name), tuple(file_ids)], ensure_ascii=False)
+    return "plan-origin:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
+def _source_group_physical_lineage(group):
+    """Читает физическую папку как из базы, так и из её виртуального потомка."""
+    physical_id = str(group.get("physical_group_id") or "")
+    physical_name = str(group.get("physical_group_name") or "")
+    if group.get("physical"):
+        physical_name = physical_name or str(group.get("name") or "").strip()
+        physical_id = physical_id or str(group.get("id") or "")
+        if not physical_id:
+            physical_id = _source_group_origin_id(group.get("file_ids", ()), physical_name)
+    return physical_id, physical_name
+
+
+def _source_group_local_metadata(group):
+    """Учитывает сохранённые теги источника и ближайшие переопределения."""
+    source_group = group.get("source_group")
+    return merge_metadata_overrides(
+        source_group.get("metadata_overrides", {})
+        if isinstance(source_group, dict)
+        else {},
+        group.get("metadata_overrides", {}),
+    )
+
+
+def _combine_source_group_record_snapshots(records):
+    """Собирает состав и известные оценки соседних записей за один проход."""
+    combined = copy.deepcopy(records[0])
+    members = []
+    estimates = {}
+    has_estimates = False
+    duration = 0.0
+    has_duration = False
+    for group in records:
+        file_ids = group.get("file_ids", ())
+        members.extend(file_ids)
+        source_group = group.get("source_group")
+        source_estimates = (
+            source_group.get("estimated_durations")
+            if isinstance(source_group, dict)
+            else None
+        )
+        group_estimates = {}
+        for values in (source_estimates, group.get("estimated_durations")):
+            if isinstance(values, dict):
+                has_estimates = True
+                group_estimates.update(values)
+        estimates.update(
+            (file_id, copy.deepcopy(group_estimates[file_id]))
+            for file_id in file_ids if file_id in group_estimates
+        )
+        if file_ids and all(file_id in group_estimates for file_id in file_ids):
+            group_duration = sum(
+                _finite_nonnegative_float(group_estimates[file_id], default=0.0)
+                for file_id in file_ids
+            )
+        else:
+            try:
+                group_duration = float(group.get("estimated_duration"))
+            except (TypeError, ValueError, OverflowError):
+                group_duration = math.nan
+        if math.isfinite(group_duration) and group_duration >= 0:
+            duration += group_duration
+            has_duration = True
+        else:
+            for file_id in file_ids:
+                if file_id in group_estimates:
+                    duration += _finite_nonnegative_float(group_estimates[file_id], default=0.0)
+                    has_duration = True
+    combined["file_ids"] = tuple(members)
+    if has_estimates:
+        combined["estimated_durations"] = estimates
+    if has_duration:
+        combined["estimated_duration"] = duration
+    return combined
+
+
+def source_group_replanning_records(records, *, split_current=False):
+    """Восстанавливает исходные базы или сохраняет текущие части для нового деления.
+
+    Потомки одной базы объединяются только рядом друг с другом и по явному
+    происхождению; суффиксы имён не разбираются. Автоматические части с одним
+    шаблоном восстанавливают общую плоскую книгу. Различающиеся локальные теги
+    требуют выбора текущих частей либо явного объединения с выбором тегов.
+    """
+    snapshots = _source_group_record_snapshots(records)
+    if split_current:
+        return snapshots
+    runs = []
+    last_key = None
+    for index, group in enumerate(snapshots):
+        if not group["file_ids"]:
+            continue
+        origin_id = str(group.get("plan_origin_id") or "")
+        physical_id, physical_name = _source_group_physical_lineage(group)
+        if origin_id:
+            key = ("origin", origin_id)
+            group["name"] = str(group.get("plan_origin_name", group.get("name") or ""))
+            group["name_template"] = None
+        elif physical_id:
+            key = ("physical", physical_id)
+            group["name"] = physical_name or str(group.get("name") or "")
+            group["name_template"] = None
+            group["physical_group_id"] = physical_id
+            group["physical_group_name"] = physical_name
+        elif group.get("name_template") is not None:
+            key = ("automatic", str(group["name_template"]))
+        else:
+            key = ("manual", index)
+        if key != last_key:
+            runs.append([group])
+            last_key = key
+        else:
+            previous = runs[-1][0]
+            if _source_group_local_metadata(previous) != _source_group_local_metadata(group):
+                name = str(previous.get("name") or "исходной группы")
+                raise ValueError(
+                    f"У частей «{name}» различаются локальные теги. "
+                    "Выберите разбиение текущих частей или объедините их "
+                    "с явным выбором тегов."
+                )
+            runs[-1].append(group)
+    return tuple(_combine_source_group_record_snapshots(run) for run in runs)
+
+
+def split_estimated_source_group_records(
+    base_groups,
+    durations,
+    limit_seconds,
+    max_files=0,
+    *,
+    char_counts=None,
+    max_chars=0,
+):
+    """Делит каждую исходную группу независимо от соседних групп.
+
+    ``base_groups`` содержит упорядоченные записи физических папок или уже
+    принятых виртуальных частей. Ограничения применяются внутри каждой записи,
+    поэтому длинный «Том 01» получает части «Том 01-1», «Том 01-2», а главы
+    следующего тома не переходят через его границу. Разрядность суффикса
+    определяется числом частей этого тома. Возвращается снимок частей;
+    файлы и настройки вызывающего приложения функция не меняет.
+    """
+    if isinstance(base_groups, dict):
+        values = tuple(
+            dict(group or {}, id=group_id)
+            for group_id, group in base_groups.items()
+            if isinstance(group, dict)
+        )
+    else:
+        values = tuple(group for group in (base_groups or ()) if group is not None)
+    result = []
+    for raw_group in values:
+        if isinstance(raw_group, dict):
+            file_ids = tuple(
+                str(value)
+                for value in (
+                    raw_group.get("file_ids")
+                    or raw_group.get("ids")
+                    or raw_group.get("files")
+                    or ()
+                )
+            )
+            base = copy.deepcopy(raw_group)
+        else:
+            file_ids = tuple(str(value) for value in (raw_group or ()))
+            base = {}
+        if not file_ids:
+            continue
+        chunks = split_estimated_source_file_ids(
+            file_ids,
+            durations,
+            limit_seconds,
+            max_files,
+            char_counts=char_counts,
+            max_chars=max_chars,
+        )
+        total = len(chunks)
+        for part_index, chunk in enumerate(chunks, 1):
+            # Состав заменяется ниже: не копируем всю книгу для каждой части.
+            item = copy.deepcopy({key: value for key, value in base.items() if key != "file_ids"})
+            item["file_ids"] = tuple(chunk)
+            base_name = str(base.get("name") or "").strip()
+            if total > 1 and base_name and base.get("name_template") is None:
+                item["name"] = f"{base_name}-{format_adaptive_index(part_index, total)}"
+            item["estimated_duration"] = sum(
+                _finite_nonnegative_float((durations or {}).get(file_id), default=0.0)
+                for file_id in chunk
+            )
+            result.append(item)
+    return tuple(result)
+
+
 def group_selected_source_file_ids(
     ordered_file_ids,
     current_groups,
@@ -1846,6 +2137,64 @@ def merge_source_m4b_group_indexes(current_groups, selected_indexes):
     )
 
 
+def merge_source_group_records(records, selected_indexes, *, name=None, metadata_index=None):
+    """Объединяет соседние части с выбранным именем и источником локальных тегов.
+
+    По умолчанию имя и теги берутся из первой части в дереве. Индекс владельца
+    тегов относится к исходному списку записей и должен входить в выделение.
+    Общая физическая папка сохраняется; объединение разных баз становится
+    самостоятельной ручной базой для последующего разбиения.
+    """
+    snapshots = _source_group_record_snapshots(records)
+    selected_indexes = tuple(selected_indexes or ())
+    merged_groups = merge_source_m4b_group_indexes(
+        tuple(group["file_ids"] for group in snapshots), selected_indexes,
+    )
+    indexes = sorted(set(int(index) for index in selected_indexes))
+    first, last = indexes[0], indexes[-1]
+    try:
+        metadata_owner = first if metadata_index is None else int(metadata_index)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("выберите источник тегов среди объединяемых частей") from None
+    if metadata_owner not in indexes:
+        raise ValueError("источник тегов должен входить в объединяемые части")
+    merged_name = str(snapshots[first].get("name") or "").strip() if name is None else str(name).strip()
+    if name is not None and not merged_name:
+        raise ValueError("название объединённой части не может быть пустым")
+    selected = snapshots[first:last + 1]
+    merged = _combine_source_group_record_snapshots(selected)
+    merged["file_ids"] = merged_groups[first]
+    merged["name"] = merged_name
+    merged["name_template"] = None
+    metadata = _source_group_local_metadata(snapshots[metadata_owner])
+    merged["metadata_overrides"] = metadata
+    if isinstance(merged.get("source_group"), dict):
+        merged["source_group"]["metadata_overrides"] = copy.deepcopy(metadata)
+
+    physical = tuple(_source_group_physical_lineage(group) for group in selected)
+    common_physical = bool(physical[0][0]) and all(value == physical[0] for value in physical)
+    if common_physical:
+        merged["physical_group_id"], merged["physical_group_name"] = physical[0]
+    else:
+        for key in ("physical", "physical_group_id", "physical_group_name"):
+            merged.pop(key, None)
+
+    origins = tuple(str(group.get("plan_origin_id") or "") for group in selected)
+    common_origin = bool(origins[0]) and all(value == origins[0] for value in origins)
+    if common_origin:
+        merged["plan_origin_id"] = origins[0]
+        merged["plan_origin_name"] = str(
+            selected[0].get("plan_origin_name", selected[0].get("name") or "")
+        )
+    elif common_physical and not any(origins):
+        merged.pop("plan_origin_id", None)
+        merged.pop("plan_origin_name", None)
+    else:
+        merged["plan_origin_id"] = _source_group_origin_id(merged["file_ids"], merged_name)
+        merged["plan_origin_name"] = merged_name
+    return snapshots[:first] + (merged,) + snapshots[last + 1:]
+
+
 def source_group_rebuild_overrides(plan_groups):
     """Сохраняет ручные имена и теги неизменившихся виртуальных частей.
 
@@ -1872,6 +2221,12 @@ def source_group_rebuild_overrides(plan_groups):
                 raw_group.get("metadata_overrides", {})
             )
         }
+        for key in (
+            "physical", "physical_group_id", "physical_group_name",
+            "plan_origin_id", "plan_origin_name",
+        ):
+            if key in raw_group:
+                override[key] = copy.deepcopy(raw_group[key])
         if raw_group.get("name_template") is None:
             name = str(raw_group.get("name") or "").strip()
             if name:
@@ -1879,6 +2234,193 @@ def source_group_rebuild_overrides(plan_groups):
                 override["name_template"] = None
         result[file_ids] = override
     return result
+
+
+def source_group_boundary_overrides(base_groups, split_groups):
+    """Сохраняет имена и локальные теги при разбиении исходных групп.
+
+    Группа, целиком принадлежащая одной физической папке/виртуальной части,
+    наследует её метаданные. Если таких частей несколько, имя получает локальный
+    суффикс ``-1``, ``-2`` и т. д. Номер ``{part}`` в пользовательском шаблоне
+    остаётся сквозным номером результата; этот снимок задаёт только понятное
+    базовое имя самой группы.
+    """
+    if isinstance(base_groups, dict):
+        values = tuple(
+            dict(group or {}, id=group_id)
+            for group_id, group in base_groups.items()
+            if isinstance(group, dict)
+        )
+    else:
+        values = tuple(group for group in (base_groups or ()) if group is not None)
+    base_by_owner = {}
+    provenance_by_owner = {}
+    owner_by_file_id = {}
+    for owner_index, raw_group in enumerate(values):
+        if isinstance(raw_group, dict):
+            file_ids = tuple(
+                str(value)
+                for value in (
+                    raw_group.get("file_ids")
+                    or raw_group.get("ids")
+                    or raw_group.get("files")
+                    or ()
+                )
+            )
+            group = raw_group
+        else:
+            file_ids = tuple(str(value) for value in (raw_group or ()))
+            group = {}
+        if not file_ids:
+            continue
+        base_by_owner[owner_index] = group
+        provenance = {}
+        base_name = str(group.get("name") or "").strip()
+        physical_id, physical_name = _source_group_physical_lineage(
+            dict(group, file_ids=file_ids),
+        )
+        if physical_id:
+            provenance["physical_group_id"] = physical_id
+            provenance["physical_group_name"] = physical_name
+        origin_id = str(group.get("plan_origin_id") or "")
+        if origin_id:
+            provenance["plan_origin_id"] = origin_id
+            provenance["plan_origin_name"] = str(group.get("plan_origin_name", base_name))
+        elif not physical_id and base_name and group.get("name_template") is None:
+            provenance["plan_origin_id"] = _source_group_origin_id(file_ids, base_name)
+            provenance["plan_origin_name"] = base_name
+        provenance_by_owner[owner_index] = provenance
+        for file_id in file_ids:
+            owner_by_file_id.setdefault(file_id, owner_index)
+
+    chunks = []
+    for raw_group in (split_groups or ()):
+        if isinstance(raw_group, dict):
+            file_ids = tuple(
+                str(value)
+                for value in (
+                    raw_group.get("file_ids")
+                    or raw_group.get("ids")
+                    or raw_group.get("files")
+                    or ()
+                )
+            )
+        else:
+            file_ids = tuple(str(value) for value in (raw_group or ()))
+        if file_ids:
+            chunks.append(file_ids)
+    chunks_by_owner = {}
+    owners_for_chunk = []
+    for file_ids in chunks:
+        owners = {
+            owner_by_file_id[file_id]
+            for file_id in file_ids
+            if file_id in owner_by_file_id
+        }
+        owner = (
+            next(iter(owners))
+            if len(owners) == 1 and all(file_id in owner_by_file_id for file_id in file_ids)
+            else None
+        )
+        owners_for_chunk.append(owner)
+        if owner is not None:
+            chunks_by_owner.setdefault(owner, []).append(file_ids)
+
+    result = {}
+    local_indexes = {owner: {} for owner in chunks_by_owner}
+    for owner, owner_chunks in chunks_by_owner.items():
+        for index, file_ids in enumerate(owner_chunks, 1):
+            local_indexes[owner][file_ids] = index
+
+    for file_ids, owner in zip(chunks, owners_for_chunk):
+        override = {}
+        if owner is not None:
+            base = base_by_owner.get(owner, {})
+            base_name = str(base.get("name") or "").strip()
+            override.update(provenance_by_owner.get(owner, {}))
+            metadata = merge_metadata_overrides(
+                base.get("source_group", {}).get("metadata_overrides", {})
+                if isinstance(base.get("source_group"), dict)
+                else {},
+                base.get("metadata_overrides", {}),
+            )
+            if metadata:
+                override["metadata_overrides"] = copy.deepcopy(metadata)
+            stable_name = bool(
+                base_name
+                and (
+                    base.get("name_template") is None
+                    or base.get("physical")
+                )
+            )
+            if stable_name:
+                owner_chunks = chunks_by_owner.get(owner, ())
+                if len(owner_chunks) > 1:
+                    local_index = local_indexes[owner].get(file_ids, 1)
+                    override["name"] = (
+                        f"{base_name}-{format_adaptive_index(local_index, len(owner_chunks))}"
+                    )
+                    override["name_template"] = None
+                else:
+                    override["name"] = base_name
+                    override["name_template"] = base.get("name_template")
+        if override:
+            result[tuple(file_ids)] = override
+    return result
+
+
+def source_group_plan_preview_data(
+    groups, path_by_id, estimates, *, book_name, group_overrides=None,
+):
+    """Описывает оценочные части до применения плана к дереву TXT."""
+    groups = tuple(tuple(group) for group in groups or ())
+    total = sum(len(group) for group in groups)
+    overrides = group_overrides or {}
+    contexts = []
+    offset = 0
+    for index, members in enumerate(groups, 1):
+        if not members:
+            continue
+        paths = tuple(path_by_id[file_id] for file_id in members)
+        first = offset + 1
+        last = offset + len(members)
+        override = overrides.get(tuple(str(value) for value in members), {})
+        fixed_name = str(override.get("name") or "").strip()
+        context = {
+            "book": book_name, "name": book_name, "group": fixed_name or book_name,
+            "title": book_name, "source_name": book_name, "source_title": book_name,
+            "filename": Path(paths[0]).stem,
+            "num": index, "index": index, "group_index": index,
+            "file_index": 1, "chapter": first, "chapter_count": total,
+            "part": index, "volume": index, "parts": len(groups),
+            "first_index": first, "last_index": last, "first": first, "last": last,
+            "range": format_chapter_range(first, last, total_count=total),
+            "first_name": Path(paths[0]).stem, "last_name": Path(paths[-1]).stem,
+            "format": "m4b", "ext": "m4b", "profile": "",
+            "author": str(override.get("metadata_overrides", {}).get("artist", "") or ""),
+            "estimated_chapters": len(members), "_source_paths": paths,
+            "metadata_overrides": copy.deepcopy(override.get("metadata_overrides", {})),
+        }
+        if all(file_id in estimates for file_id in members):
+            context["estimated_duration"] = sum(
+                _finite_nonnegative_float(estimates[file_id], default=0.0)
+                for file_id in members
+            )
+        if fixed_name:
+            context["_planned_group_name"] = fixed_name
+        contexts.append(context)
+        offset = last
+    return {
+        "contexts": contexts,
+        "album_contexts": contexts,
+        "preview_notice": (
+            "Оценочное разбиение по текущим лимитам. Длительность рассчитана "
+            "по подготовленным символам и заданным явным паузам; после синтеза "
+            "она может отличаться из-за темпа голоса. "
+            "Имена сохранённых групп наследуются от исходных томов. "
+            "Просмотр не меняет очередь и не создаёт файлы."
+        ),
+    }
 
 
 def effective_group_subfolder(merge_files, subfolder_requested):
@@ -1955,26 +2497,31 @@ def sanitize_filename_component(value, fallback="Без названия", max_l
     Windows и завершающие точки/пробелы.
     """
     text = unicodedata.normalize("NFC", str(value or ""))
-    text = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", text)
+    text = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "_", text)
     text = re.sub(r"\s+", " ", text).strip().rstrip(". ")
 
     fallback_text = unicodedata.normalize("NFC", str(fallback or "Без названия"))
-    fallback_text = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", fallback_text)
+    fallback_text = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "_", fallback_text)
     fallback_text = re.sub(r"\s+", " ", fallback_text).strip().rstrip(". ")
     if not fallback_text:
         fallback_text = "Без названия"
     if not text:
         text = fallback_text
 
+    max_length = max(1, int(max_length))
+    text = text[:max_length].rstrip(". ") or fallback_text[:max_length].rstrip(". ") or "_"
+
     # Windows считает эти базовые имена зарезервированными даже с расширением.
+    # Проверяем после обрезки, чтобы длинное имя вроде CON_extra при малом
+    # max_length не превратилось в зарезервированное CON.
     if re.fullmatch(
         r"(?i)(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?",
         text,
     ):
         text = f"_{text}"
+        if len(text) > max_length:
+            text = text[:max_length].rstrip(". ") or "_"
 
-    max_length = max(1, int(max_length))
-    text = text[:max_length].rstrip(". ")
     return text or fallback_text[:max_length] or "_"
 
 
@@ -2715,11 +3262,9 @@ def normalize_source_m4b_template(value):
 def _source_m4b_template_from_config(config):
     """Получает шаблон M4B для исходников из снимка настроек или запуска.
 
-    ``source_m4b_template`` используется как временное имя в снимке фоновой
-    задачи. Основной сохранённый ключ называется ``synthesis_m4b_template``. Если временный
-    ключ присутствует, он имеет приоритет (явная пустая строка означает форму
-    ``{book}``); иначе используется основной. Это не позволяет старым прямым
-    вызовам незаметно вернуть суффикс ``Главы {range}``.
+    В снимке запуска ``source_m4b_template`` имеет приоритет, если его значение
+    отлично от ``None``. При отсутствующем ключе или ``None`` используется
+    сохранённый ``synthesis_m4b_template``. Явная пустая строка означает ``{book}``.
     """
     values = config if isinstance(config, dict) else {}
     # ``None`` отмечает отсутствующее значение в старых прямых вызовах;
@@ -2845,11 +3390,6 @@ def resolve_m4b_auto_duration_limit(
         return safe
     return 0.0
 
-
-# Понятные алиасы делают правило доступным для интеграций и не требуют
-# зависимости от внутреннего имени ``effective_*``.
-automatic_m4b_duration_limit = resolve_m4b_auto_duration_limit
-resolve_m4b_volume_limit = resolve_m4b_auto_duration_limit
 
 # Для ``m4a`` (обычного аудиопотока AAC/MP4) подходит тот же профиль,
 # что и для MP3/Opus/Vorbis/WAV. ``m4b`` остаётся целью с главами:
@@ -3483,8 +4023,12 @@ def timecode_preset_for_template(template):
     for _label, key, builtin in TIMECODE_PRESETS:
         if value == builtin:
             return key
+    try:
+        parsed = list(string.Formatter().parse(value))
+    except ValueError:
+        return "custom"
     if any(field == "start" and spec == "youtube"
-           for _literal, field, spec, _conversion in string.Formatter().parse(value)):
+           for _literal, field, spec, _conversion in parsed):
         return TIMECODE_PRESET_YOUTUBE
     return "custom"
 
@@ -3528,13 +4072,19 @@ def timecode_output_path(audio_path, options, *, context=None):
     # NAME_MAX на macOS/Linux задаётся байтами, поэтому кириллица сокращается
     # по UTF-8 без разрезания символа. Расширение остаётся читаемым.
     if len(rendered.encode("utf-8")) > 240:
-        rendered = rendered[:-4].encode("utf-8")[:236].decode("utf-8", errors="ignore") + ".txt"
+        trimmed_stem = rendered[:-4].encode("utf-8")[:236].decode("utf-8", errors="ignore")
+        trimmed_stem = sanitize_filename_component(
+            trimmed_stem, fallback="chapters", max_length=220
+        )
+        rendered = trimmed_stem + ".txt"
     output_dir = Path(normalized["output_dir"]).expanduser() if normalized["output_dir"] else audio_path.parent
     return output_dir / rendered
 
 
-def build_timecode_timeline(chapters, *, pause_ms=0, pause_start_ms=0, pause_end_ms=0):
-    """Строит общую шкалу глав; пауза принадлежит предыдущей главе."""
+def build_timecode_timeline(
+    chapters, *, pause_ms=0, pause_start_ms=0, pause_end_ms=0, sample_rate=None,
+):
+    """Строит шкалу глав; при заданной частоте паузы совпадают с PCM FFmpeg."""
     items = []
     for item in chapters or ():
         item = dict(item or {})
@@ -3546,9 +4096,21 @@ def build_timecode_timeline(chapters, *, pause_ms=0, pause_start_ms=0, pause_end
             duration = 0.0
         item["duration"] = duration
         items.append(item)
-    between = max(0, _normalized_pause_milliseconds(pause_ms)) / 1000.0
-    start_pause = max(0, _normalized_pause_milliseconds(pause_start_ms)) / 1000.0
-    end_pause = max(0, _normalized_pause_milliseconds(pause_end_ms)) / 1000.0
+    between_ms = max(0, _normalized_pause_milliseconds(pause_ms))
+    start_ms = max(0, _normalized_pause_milliseconds(pause_start_ms))
+    end_ms = max(0, _normalized_pause_milliseconds(pause_end_ms))
+    between = between_ms / 1000.0
+    start_pause = start_ms / 1000.0
+    end_pause = end_ms / 1000.0
+    if sample_rate is not None:
+        sample_rate = int(sample_rate)
+        if sample_rate <= 0:
+            raise ValueError("частота дискретизации должна быть положительной")
+        # atrim=duration округляет половину отсчёта вверх; крайние паузы
+        # используют явно заданный end_sample=round(...) в фильтре сборки.
+        between = ((sample_rate * between_ms + 500) // 1000) / sample_rate
+        start_pause = round(sample_rate * start_ms / 1000.0) / sample_rate
+        end_pause = round(sample_rate * end_ms / 1000.0) / sample_rate
     cursor = 0.0
     timeline = []
     for index, item in enumerate(items, 1):
@@ -3673,16 +4235,18 @@ def validate_timecode_timeline(timeline, *, preset="contents"):
     if len(rows) < 3:
         warnings_found.append("для YouTube нужно минимум три главы")
     previous = -1.0
+    order_bad = False
+    short_chapter = False
     for row in rows:
         start = float(row.get("start", 0) or 0)
         mark = int(start)
-        if mark <= previous:
+        if not order_bad and mark <= previous:
             warnings_found.append("метки глав должны возрастать")
-            break
+            order_bad = True
         previous = mark
-        if float(row.get("duration", 0) or 0) < 10.0:
+        if not short_chapter and float(row.get("duration", 0) or 0) < 10.0:
             warnings_found.append("длительность каждой главы должна быть не менее 10 секунд")
-            break
+            short_chapter = True
     return tuple(dict.fromkeys(warnings_found))
 
 
@@ -3798,12 +4362,12 @@ def _timecode_export_options(target, *, context=None, chapters=None):
             "timecode_chapters": chapters}
 
 
-_STANDARD_INTEGER_FORMAT_RE = re.compile(r"0?\d*d")
+_STANDARD_INTEGER_FORMAT_RE = re.compile(r"(?:0?[1-9])?d")
 _COUNTER_START_AND_FORMAT_RE = re.compile(
-    r"(?P<start>\d+):(?P<number_format>0?\d*d|auto|adaptive)"
+    r"(?P<start>\d{1,12}):(?P<number_format>00d|(?:0?[1-9])?d|auto)"
 )
 ADAPTIVE_COUNTER_FORMAT = "__adaptive__"
-_ADAPTIVE_COUNTER_FORMAT_ALIASES = frozenset({"00d", "auto", "adaptive"})
+_ADAPTIVE_COUNTER_FORMAT_ALIASES = frozenset({"00d", "auto"})
 
 
 def _parse_counter_format_spec(format_spec):
@@ -3822,10 +4386,9 @@ def _parse_counter_format_spec(format_spec):
             return int(value), ""
         except (ValueError, OverflowError):
             raise TemplateError("начальный номер слишком длинный") from None
-    # ``00d`` задаёт короткую форму для адаптивной разрядности. Алиасы ``auto`` и
-    # ``adaptive`` оставлены для шаблонов, которые читаются не только людьми,
-    # но и внешними настройками. Проверяем их до стандартных спецификаторов:
-    # иначе ``00d`` означал бы обычное целое число без дополнения нулями.
+    # Помощник вставляет ``00d``; ``auto`` задаёт тот же формат словами.
+    # Проверяем их до обычного формата,
+    # в котором ``00d`` означал бы целое число без ведущих нулей.
     if value in _ADAPTIVE_COUNTER_FORMAT_ALIASES:
         return None, ADAPTIVE_COUNTER_FORMAT
     if _STANDARD_INTEGER_FORMAT_RE.fullmatch(value):
@@ -3870,14 +4433,10 @@ def _adaptive_counter_width(field_name, raw, context, start=None, offset=0):
             total = context.get(
                 "volume_chapter_count", context.get("chapter_count", 1)
             )
-        elif field_name == "num":
-            # В групповых шаблонах num задаёт номер тома/группы, в шаблонах
-            # отдельных файлов и глав задаёт позицию элемента.
-            if context.get("num") == context.get("part"):
-                total = context.get("parts", 1)
-            else:
-                total = context.get("chapter_count", 1)
         else:
+            # num и index по умолчанию обозначают файл/главу. Рендереры
+            # частей и планировщики групп явно передают их общий размер:
+            # совпадение текущего номера с part не определяет роль счётчика.
             total = context.get("chapter_count", 1)
     try:
         total = max(1, int(total or 1))
@@ -3901,16 +4460,90 @@ def _adaptive_counter_width(field_name, raw, context, start=None, offset=0):
     return max(1, len(str(max(abs(current), abs(first), abs(last)))))
 
 
+def _validate_template_field_width(format_spec):
+    """Сохраняет старые обычные ширины до предела компонента имени файла."""
+    if re.fullmatch(r"\d+", format_spec):
+        digits = format_spec.lstrip("0") or "0"
+        if len(digits) > 3 or int(digits) > 180:
+            raise TemplateError("ширина поля не должна превышать 180")
+
+
+def _width_only_counter_format_spec(field_name, raw, format_spec, context):
+    """Выбирает разрядность числового поля, которое не задаёт старт серии."""
+    _validate_template_field_width(format_spec)
+    count_fields = {"parts", "chapter_count", "volume_chapter_count"}
+    chapter_fields = {"first_index", "last_index", "first", "last", "chapter"}
+    if field_name not in count_fields | chapter_fields:
+        return format_spec
+    if _COUNTER_START_AND_FORMAT_RE.fullmatch(format_spec):
+        raise TemplateError(f"поле {{{field_name}}} не поддерживает начальный номер")
+    if format_spec in _ADAPTIVE_COUNTER_FORMAT_ALIASES:
+        width = (
+            max(1, len(str(abs(int(raw)))))
+            if field_name in count_fields
+            else _adaptive_counter_width(field_name, raw, context, start=1)
+        )
+        return f"0{width}d"
+    return format_spec
+
+
+def _template_range_bounds(raw, context):
+    """Возвращает точные границы и отличает диапазон от одного номера."""
+    match = re.fullmatch(r"\s*(\d+)(?:\s*-\s*(\d+))?\s*", str(raw))
+    if match is None:
+        raise TemplateError("для форматирования {range} нужен числовой диапазон глав")
+    bounds = []
+    for field_name, fallback in (
+        ("first_index", match.group(1)),
+        ("last_index", match.group(2) or match.group(1)),
+    ):
+        value = context.get(field_name)
+        value = fallback if value is None else value
+        if not re.fullmatch(r"\d+", str(value)):
+            raise TemplateError(f"граница {field_name} должна быть целым неотрицательным числом")
+        bounds.append(int(value))
+    first, last = bounds
+    if last < first:
+        raise TemplateError("конец диапазона {range} не может быть меньше начала")
+    return first, last, match.group(2) is not None or first != last
+
+
+def _render_template_range(raw, format_spec, context):
+    """Применяет старт и разрядность к номерам глав в диапазоне.
+
+    Точные границы берутся из контекста; числовой текст служит запасным
+    источником для старых снимков и сохраняет форму одиночного номера.
+    Адаптивная ширина учитывает всю последовательность глав после сдвига.
+    """
+    start, number_format = _parse_counter_format_spec(format_spec)
+    first, last, is_range = _template_range_bounds(raw, context)
+    shift = start - 1 if start is not None else 0
+    first += shift
+    last += shift
+    if number_format == ADAPTIVE_COUNTER_FORMAT:
+        width = _adaptive_counter_width(
+            "range", last, context, start=start if start is not None else 1,
+        )
+        number_format = f"0{width}d"
+    rendered = format(first, number_format)
+    if is_range:
+        rendered += "-" + format(last, number_format)
+    return rendered
+
+
 def validate_filename_template(template, allowed_fields):
     """Проверяет шаблон и возвращает используемые поля.
 
     Разрешены только простые имена полей и числовые спецификаторы (`:02d`,
-    ``:04d``). ``:00d`` (а также ``:auto``) включает адаптивную разрядность
+    ``:04d``). ``:00d`` включает адаптивную разрядность
     по общему диапазону счётчика. Для позиционных счётчиков обычное число
     после двоеточия (``:10``) задаёт начальное значение; суффикс `d`
     сохраняет обычное форматирование. Для остальных числовых полей число
     без `d` задаёт ширину, а не новое начало последовательности.
     Запись ``:10:03d`` сочетает старт с 10 и трёхзначное представление.
+    Форма ``:auto`` равнозначна ``:00d``.
+    Для ``range`` эти параметры применяются к обоим концам диапазона глав;
+    без спецификатора сохраняется готовый текст диапазона.
     Доступ к атрибутам/индексам (`{x.__class__}`, `{x[0]}`) и неизвестные
     токены блокируются до запуска фонового обработчика. `{{` и `}}` остаются обычными
     экранированными скобками Python Formatter.
@@ -3937,13 +4570,23 @@ def validate_filename_template(template, allowed_fields):
                     f"преобразование !{conversion} не поддерживается"
                 )
             if format_spec and not (
-                re.fullmatch(r"0?\d*d?", format_spec)
+                _STANDARD_INTEGER_FORMAT_RE.fullmatch(format_spec)
+                or re.fullmatch(r"\d+", format_spec)
                 or format_spec in _ADAPTIVE_COUNTER_FORMAT_ALIASES
                 or _COUNTER_START_AND_FORMAT_RE.fullmatch(format_spec)
             ):
                 raise TemplateError(
                     f"спецификатор :{format_spec} не поддерживается"
                 )
+            # Число без d задаёт старт только позиционным счётчикам. Остальные
+            # поля передают его Python Formatter как ширину, которой тоже нужен лимит.
+            if (re.fullmatch(r"\d+", format_spec)
+                    and field_name not in {
+                        "num", "index", "chapter", "part", "volume", "range",
+                        "group_index", "file_index", "book_index",
+                        "global_index", "volume_index",
+                    }):
+                _validate_template_field_width(format_spec)
             fields.append(field_name)
     except TemplateError:
         raise
@@ -4012,6 +4655,8 @@ def render_template_with_counter_starts(
     значение: при нулевом смещении ``{volume:10}`` даёт 10, а при смещении
     следующего тома даёт 11. Спецификатор с ``d`` остаётся стандартным
     форматированием Python, поэтому ``{volume:03d}`` даёт 001, 002 и далее.
+    У ``range`` старт сдвигает оба номера глав: ``{range:0:03d}`` превращает
+    диапазон 1–100 в 000–099. Обычный ``{range}`` сохраняет исходный текст.
     """
     value = str(template or "")
     context = dict(context or {})
@@ -4029,7 +4674,10 @@ def render_template_with_counter_starts(
             if field_name is None:
                 continue
             raw = context[field_name]
-            if field_name in offsets and format_spec:
+            if field_name == "range" and format_spec:
+                raw = _render_template_range(raw, format_spec, context)
+                format_spec = ""
+            elif field_name in offsets and format_spec:
                 start, number_format = _parse_counter_format_spec(format_spec)
                 if start is not None:
                     raw = start + max(0, int(offsets[field_name]))
@@ -4044,6 +4692,10 @@ def render_template_with_counter_starts(
                             offset=offsets.get(field_name, 0),
                         )
                     )
+            elif format_spec:
+                format_spec = _width_only_counter_format_spec(
+                    field_name, raw, format_spec, context,
+                )
             converted = formatter.convert_field(raw, conversion)
             output.append(formatter.format_field(converted, format_spec))
         return "".join(output)
@@ -4054,6 +4706,12 @@ def render_template_with_counter_starts(
 def render_m4b_part_template(template, context, allowed_fields=None):
     """Рендерит имя или тег части M4B с настраиваемым номером тома."""
     context = dict(context or {})
+    totals = context.get("_adaptive_totals")
+    totals = dict(totals) if isinstance(totals, Mapping) else {}
+    for field_name in ("num", "index"):
+        if totals.get(field_name) is None:
+            totals[field_name] = context.get("parts", 1)
+    context["_adaptive_totals"] = totals
     if "filename" not in context:
         context["filename"] = str(
             context.get("first_name")
@@ -4266,6 +4924,10 @@ def render_m4b_chapter_title(template, context, *, fallback="Глава"):
                             offset=adaptive_offset,
                         )
                     )
+            elif format_spec:
+                format_spec = _width_only_counter_format_spec(
+                    field_name, raw, format_spec, context,
+                )
             converted = formatter.convert_field(raw, conversion)
             output.append(formatter.format_field(converted, format_spec))
         rendered = "".join(output)
@@ -4752,9 +5414,13 @@ def plan_source_output_paths(source_root, output_root, files, *, mirror_relative
 def escape_ffmetadata_value(value):
     """Экранирует значение для FFmpeg ffmetadata (UTF-8)."""
     text = str(value if value is not None else "")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = text.replace("\\", "\\\\")
-    text = text.replace("\n", "\\n").replace("\r", "\\r")
     text = text.replace("=", "\\=").replace(";", "\\;").replace("#", "\\#")
+    # По спецификации FFmpeg ffmetadata перенос строки внутри значения
+    # кодируется обратным слешем перед реальным переводом строки (`\\\n`),
+    # тогда как литерал `\n` парсер превращает в букву `n`.
+    text = text.replace("\n", "\\\n")
     return text
 
 
@@ -4780,7 +5446,7 @@ def build_ffmetadata_chapters(
     lines = [";FFMETADATA1"]
     for key, value in (metadata or {}).items():
         if value not in (None, ""):
-            lines.append(f"{key}={escape_ffmetadata_value(value)}")
+            lines.append(f"{escape_ffmetadata_value(key)}={escape_ffmetadata_value(value)}")
     current = 0.0
     for index, chapter in enumerate(chapters or (), 1):
         if isinstance(chapter, dict):
@@ -4813,8 +5479,8 @@ def build_ffmetadata_chapters(
             end = float(end)
         except (TypeError, ValueError, OverflowError):
             raise ValueError(f"у главы {index} некорректный END") from None
-        if not math.isfinite(end):
-            raise ValueError(f"у главы {index} END должен быть конечным")
+        if not math.isfinite(end) or end < start:
+            raise ValueError(f"у главы {index} END должен быть конечным и не меньше START")
         start_tick = max(0, int(round(start * ticks_per_second)))
         end_tick = max(start_tick + 1, int(round(end * ticks_per_second)))
         lines.extend(
@@ -5259,6 +5925,7 @@ def build_m4b_ffmpeg_command(
     """
     cmd = [
         str(ffmpeg_path),
+        "-nostdin",
         "-y",
         "-hide_banner",
         "-f",
@@ -5839,6 +6506,14 @@ def _source_synthesis_group_members(groups, file_records):
             member_ids.add(record["id"])
             covered.add(record["id"])
         if members:
+            if partial_group:
+                # Выбор части тома не должен получить путь полной книги после
+                # второго прохода, иначе он мог бы заменить уже готовый том.
+                source_group.pop("physical_group_id", None)
+                source_group.pop("physical_group_name", None)
+                source_group.pop("plan_origin_id", None)
+                source_group.pop("plan_origin_name", None)
+                source_group["physical"] = False
             try:
                 estimated_value = float(estimated or 0)
             except (TypeError, ValueError, OverflowError):
@@ -6036,6 +6711,9 @@ def plan_source_synthesis_target_paths(
     used_paths = {}
 
     def add_record(record):
+        for key in ("physical_group_id", "physical_group_name", "plan_origin_id", "plan_origin_name"):
+            if not record.get(key):
+                record.pop(key, None)
         encoder = normalize_aac_encoder(aac_encoder)
         if encoder != "aac" and record.get("target", {}).get("format") in {"m4a", "m4b"}:
             record["aac_encoder"] = encoder
@@ -6235,6 +6913,7 @@ def plan_source_synthesis_target_paths(
                     "part": group_index,
                     "volume": group_index,
                     "parts": total_groups,
+                    "_adaptive_totals": {"num": total_groups, "index": total_groups},
                     "group_index": group_index,
                     "file_index": 1,
                     "num": group_index,
@@ -6309,12 +6988,35 @@ def plan_source_synthesis_target_paths(
         for group in groups:
             members = tuple(group["records"])
             if max_chapters > 0 and len(members) > max_chapters:
+                local_parts = int(math.ceil(len(members) / max_chapters))
+                stable_group_name = bool(
+                    str(group.get("name") or "").strip()
+                    and group.get("name_template") is None
+                    and not str(target.get("filename_template") or "").strip()
+                )
                 for offset in range(0, len(members), max_chapters):
+                    local_part = offset // max_chapters + 1
+                    part_members = members[offset : offset + max_chapters]
+                    estimated_by_id = group.get("source_group", {}).get("estimated_durations", {})
+                    part_estimate = (
+                        sum(_finite_nonnegative_float(estimated_by_id[member["id"]], default=0.0)
+                            for member in part_members)
+                        if all(member["id"] in estimated_by_id for member in part_members)
+                        else 0.0
+                    )
+                    split_name = str(group.get("name") or "").strip()
+                    if stable_group_name:
+                        split_name = f"{split_name}-{format_adaptive_index(local_part, local_parts)}"
                     expanded_groups.append(
                         dict(
                             group,
-                            records=members[offset : offset + max_chapters],
-                            name=group.get("name", ""),
+                            records=part_members,
+                            name=split_name,
+                            # Без оценок отдельных TXT нельзя переносить полную
+                            # длительность исходного тома в каждую его часть.
+                            estimated_duration=part_estimate,
+                            _local_part=local_part,
+                            _local_parts=local_parts,
                             _split_part=True,
                         )
                     )
@@ -6393,6 +7095,7 @@ def plan_source_synthesis_target_paths(
                 "part": part_index,
                 "volume": part_index,
                 "parts": total_parts,
+                "_adaptive_totals": {"num": total_parts, "index": total_parts},
                 "group_index": part_index,
                 "file_index": 1,
                 # Короткие алиасы, разрешённые диалогом плана исходников,
@@ -6423,6 +7126,10 @@ def plan_source_synthesis_target_paths(
                 "author": str(
                     group_metadata_overrides.get("artist", "") or ""
                 ),
+                "estimated_duration": float(
+                    group.get("estimated_duration", 0) or 0
+                ),
+                "estimated_chapters": len(members),
             }
             # Диалог оценки выводит пользовательский шаблон в имя виртуальной
             # группы. Если у цели M4B нет отдельного шаблона имени файла,
@@ -6460,16 +7167,19 @@ def plan_source_synthesis_target_paths(
                     context["title"] = root_name
                     context["source_name"] = root_name
                     context["source_title"] = root_name
-            # Лимит глав на уровне цели может превратить одну виртуальную
-            # группу в несколько записей отложенного этапа. Исходное имя оценки
-            # тогда общее, поэтому для разделённых записей используем
-            # адаптивный диапазон и сохраняем уникальные пути. Явный шаблон
-            # цели по-прежнему имеет полный приоритет и может использовать
-            # поле шаблона ``{part}``.
+            # При делении по числу глав физическое или ручное имя получает
+            # локальный суффикс, а имя из шаблона пересчитывается с диапазоном.
+            # Явный шаблон цели сохраняет приоритет и сквозной ``{part}``.
             use_group_name_fallback = (
                 has_group_name
-                and not group.get("_split_part", False)
                 and not stale_generated_name
+                and (
+                    not group.get("_split_part", False)
+                    or (
+                        group.get("name_template") is None
+                        and bool(group.get("_local_part"))
+                    )
+                )
             )
             group_name_fallback = (
                 group_name
@@ -6536,6 +7246,21 @@ def plan_source_synthesis_target_paths(
                     "parts": total_parts,
                     "group_name": group_name,
                     "name_template": group.get("name_template"),
+                    "physical_group_id": str(
+                        group.get("source_group", {}).get("physical_group_id")
+                        or (group.get("source_group", {}).get("id")
+                            if group.get("source_group", {}).get("physical") else "")
+                        or ""
+                    ),
+                    "physical_group_name": str(
+                        group.get("source_group", {}).get("physical_group_name")
+                        or (group.get("source_group", {}).get("name")
+                            if group.get("source_group", {}).get("physical") else "")
+                        or ""
+                    ),
+                    **{key: str(group.get("source_group", {})[key])
+                       for key in ("plan_origin_id", "plan_origin_name")
+                       if group.get("source_group", {}).get(key)},
                     "file_ids": tuple(item["id"] for item in members),
                     "source_paths": tuple(item["path"] for item in members),
                     "estimated_duration": float(group.get("estimated_duration", 0) or 0),
@@ -7139,13 +7864,16 @@ def reflow_source_m4b_target_records(
     # Защитное правило и явная опция «перестроить по фактической длительности»
     # имеют разный смысл. Правило лишь удерживает случайно длинную книгу в
     # консервативном лимите M4B и не должно молча отменять ручные границы томов.
-    # Явная опция, напротив, разрешает объединить границы и заново жадно
-    # упаковать всю цель.
+    # Явная опция разрешает заново упаковать цель. При сохранении физических
+    # подпапок части каждого исходного тома упаковываются отдельно.
     explicit_reflow = _config_bool(
         config.get("source_m4b_reflow_actual_duration", False),
         default=False,
     )
     preserve_existing_boundaries = bool(auto_split_long and not explicit_reflow)
+    preserve_physical_groups = _config_bool(
+        config.get("synthesis_m4b_preserve_physical_groups", True), default=True
+    )
     records = tuple(record for record in (records or ()) if isinstance(record, dict))
     if not records:
         return {"records": tuple(), "durations": {}, "diagnostics": tuple(), "changed": False}
@@ -7232,18 +7960,35 @@ def reflow_source_m4b_target_records(
             )
         return effective_m4b_duration_limit(requested)
 
-    def reflow_groups(old_groups, target_limit):
+    def reflow_groups(old_groups, target_limit, target_records):
         """Возвращает новые группы и диагностику для одной цели исходников.
 
         При включённом только автоматическом ограничении свыше 24 часов каждая
         существующая виртуальная группа считается отдельным томом: слишком
         большую группу можно разделить по границам TXT, но главы не переходят
-        через ручную границу. Явный флажок перестроения по длительности включает
-        прежнюю глобальную жадную упаковку и может объединить соседние группы.
+        через ручную границу. Явное перестроение может объединить соседние
+        части; при сохранении подпапок оно ограничено исходным физическим томом.
         """
         if target_limit <= 0:
             return tuple(old_groups), tuple()
-        if not preserve_existing_boundaries:
+        boundary_groups = old_groups
+        preserve_boundaries = preserve_existing_boundaries
+        if explicit_reflow and preserve_physical_groups and any(
+            record.get("physical_group_id") for record in target_records
+        ):
+            # Явный второй проход может перегруппировать части одного тома,
+            # но настройка подпапок сохраняет границы между исходными томами.
+            boundary_groups = []
+            previous_owner = None
+            for group, record in zip(old_groups, target_records):
+                owner = str(record.get("physical_group_id") or "")
+                if boundary_groups and owner == previous_owner:
+                    boundary_groups[-1] += tuple(group)
+                else:
+                    boundary_groups.append(tuple(group))
+                previous_owner = owner
+            preserve_boundaries = True
+        if not preserve_boundaries:
             result = reflow_m4b_groups_by_duration(
                 old_groups,
                 durations,
@@ -7255,7 +8000,7 @@ def reflow_source_m4b_target_records(
         rebuilt_groups = []
         local_diagnostics = []
         chapter_offset = 0
-        for source_group_index, group in enumerate(old_groups, 1):
+        for source_group_index, group in enumerate(boundary_groups, 1):
             result = reflow_m4b_groups_by_duration(
                 (group,),
                 durations,
@@ -7320,6 +8065,7 @@ def reflow_source_m4b_target_records(
             new_groups, reflow_diagnostics = reflow_groups(
                 old_groups,
                 target_limit,
+                target_records,
             )
             new_groups = _split_source_m4b_groups_by_chapter_count(
                 new_groups,
@@ -7379,6 +8125,49 @@ def reflow_source_m4b_target_records(
             merge_metadata_overrides(record.get("metadata_overrides", {}))
             for record in target_records
         )
+        physical_definitions = {}
+        if preserve_physical_groups:
+            for members, record in zip(old_groups, target_records):
+                physical_id = str(record.get("physical_group_id") or "")
+                if not physical_id:
+                    continue
+                definition = physical_definitions.setdefault(physical_id, {
+                    "id": physical_id,
+                    "name": str(record.get("physical_group_name") or ""),
+                    "name_template": None, "physical": True, "file_ids": (),
+                })
+                definition["file_ids"] += tuple(members)
+        origin_definitions = {}
+        for members, record in zip(old_groups, target_records):
+            origin_id = str(record.get("plan_origin_id") or "")
+            if not origin_id or record.get("physical_group_id"):
+                continue
+            definition = origin_definitions.setdefault(origin_id, {
+                "id": origin_id, "name": str(record.get("plan_origin_name") or ""),
+                "name_template": None, "plan_origin_id": origin_id,
+                "plan_origin_name": str(record.get("plan_origin_name") or ""), "file_ids": (),
+            })
+            definition["file_ids"] += tuple(members)
+        base_definitions = tuple(physical_definitions.values()) + tuple(origin_definitions.values())
+        physical_overrides = source_group_boundary_overrides(
+            base_definitions, new_groups,
+        )
+        old_physical_overrides = source_group_boundary_overrides(
+            base_definitions, old_groups,
+        )
+
+        new_group_owner_indexes = []
+        new_groups_by_owner = {}
+        for group in new_groups:
+            owners = sorted({
+                owner_index
+                for file_id in group
+                for owner_index, _position in old_owners_by_id.get(str(file_id), ())
+            })
+            owner_index = owners[0] if len(owners) == 1 else None
+            new_group_owner_indexes.append(owner_index)
+            if owner_index is not None and preserve_existing_boundaries:
+                new_groups_by_owner.setdefault(owner_index, []).append(group)
 
         def metadata_for_rebuilt_group(group):
             owner_indexes = sorted({
@@ -7397,16 +8186,65 @@ def reflow_source_m4b_target_records(
         for index, group in enumerate(new_groups, 1):
             members = tuple(str(value) for value in group)
             exact_record = old_by_exact_members.get(members, {})
+            owner_index = new_group_owner_indexes[index - 1]
+            group_name = str(exact_record.get("group_name") or "")
+            name_template = exact_record.get("name_template")
+            physical_override = physical_overrides.get(members, {})
+            old_physical_name = old_physical_overrides.get(members, {}).get("name")
+            if (group_name and name_template is None
+                    and group_name == old_physical_name
+                    and physical_override.get("name")):
+                # После уточнения длительности число частей может измениться.
+                # Унаследованный суффикс должен отвечать новой позиции даже у
+                # части с прежним составом. Произвольное ручное имя сохраняем.
+                group_name = str(physical_override["name"])
+            if not group_name and physical_override.get("name"):
+                group_name = str(physical_override["name"])
+                name_template = None
+            if (
+                owner_index is not None
+                and preserve_existing_boundaries
+                and not group_name
+            ):
+                owner_record = target_records[owner_index]
+                owner_name = str(owner_record.get("group_name") or "").strip()
+                owner_template = owner_record.get("name_template")
+                owner_parts = new_groups_by_owner.get(owner_index, ())
+                if owner_name and owner_template is None:
+                    if len(owner_parts) > 1:
+                        local_index = next(
+                            (part_index for part_index, part in enumerate(owner_parts, 1)
+                             if tuple(part) == members),
+                            1,
+                        )
+                        group_name = (
+                            f"{owner_name}-{format_adaptive_index(local_index, len(owner_parts))}"
+                        )
+                        name_template = None
+                    else:
+                        group_name = owner_name
+                        name_template = owner_template
             group_defs.append(
                 {
                     "id": f"source_m4b_reflow:{target_index}:{index}",
                     "file_ids": members,
-                    # Неизменившаяся соседняя часть сохраняет ручное имя, даже
-                    # если другая часть той же цели была разделена. Для новой
-                    # границы имя заново строится по шаблону и диапазону.
-                    "name": str(exact_record.get("group_name") or ""),
-                    "name_template": exact_record.get("name_template"),
+                    # Неизменившаяся часть сохраняет имя. Новые физические и
+                    # ручные части наследуют его с локальным суффиксом;
+                    # автоматически названные части используют шаблон.
+                    "name": group_name,
+                    "name_template": name_template,
                     "metadata_overrides": metadata_for_rebuilt_group(members),
+                    "physical_group_id": str(
+                        physical_override.get("physical_group_id")
+                        or exact_record.get("physical_group_id") or ""
+                    ),
+                    "physical_group_name": str(
+                        physical_override.get("physical_group_name")
+                        or exact_record.get("physical_group_name") or ""
+                    ),
+                    **{key: str(physical_override.get(key) or exact_record.get(key))
+                       for key in ("plan_origin_id", "plan_origin_name")
+                       if physical_override.get(key) or exact_record.get(key)},
                 }
             )
         group_defs = tuple(group_defs)
@@ -8332,6 +9170,7 @@ def plan_export_target_paths(
                             "part": volume_number,
                             "volume": volume_number,
                             "parts": volume_total,
+                            "_adaptive_totals": {"num": volume_total, "index": volume_total},
                             "_local_parts": part.total,
                             "format": fmt,
                             "profile": target.get("profile", ""),
@@ -8389,6 +9228,7 @@ def plan_export_target_paths(
                         "part": volume_number,
                         "volume": volume_number,
                         "parts": volume_total,
+                        "_adaptive_totals": {"num": group_total, "index": group_total},
                         "first_index": 1,
                         "last_index": len(children),
                         "num": group_number,
@@ -8656,6 +9496,7 @@ def build_export_m4b_tree_split_contexts(plan, export_groups, export_files):
                 "group": original_name, "book": original_name, "name": original_name,
                 "part": number, "parts": len(entries), "num": number, "index": number,
                 "first_index": part.chapter_start, "last_index": part.chapter_end,
+                "chapter_count": chapter_count,
                 "range": format_chapter_range(part.chapter_start, part.chapter_end,
                                                total_count=chapter_count),
                 "first_name": effective_export_file_title(first),
@@ -8789,7 +9630,6 @@ render_output_template = render_filename_template
 validate_output_template = validate_filename_template
 build_source_tree = scan_source_tree
 flatten_source_files = flatten_source_tree
-format_index_range = format_chapter_range
 
 
 def _config_group_rules_data():
@@ -8816,6 +9656,7 @@ def _config_group_rules_data():
         "cache": {
             "auto_trim_silence", "auto_plus", "auto_abbreviations", "auto_short_words",
             "silence_threshold", "use_cache", "cache_save_frequency",
+            "cache_publication_journal",
             "enable_cache_lru", "enable_cache_ttl", "cache_max_entries",
             "cache_ttl_hours", "skip_existing",
         },
@@ -8843,6 +9684,7 @@ def _config_group_rules_data():
             "synthesis_m4b_template", "synthesis_m4b_album_template",
             "synthesis_m4b_reflow_actual_duration",
             "synthesis_m4b_reflow_minutes",
+            "synthesis_m4b_preserve_physical_groups",
             "source_m4b_auto_split_long",
             "synthesis_mode",
             "tag_title", "tag_artist", "tag_album_artist", "tag_album",
@@ -9203,12 +10045,19 @@ def matching_normalizer_profile_entry(config, entries=None):
         if entries is not None
         else normalizer_profile_entries_from_config(source)
     )
+    builtin_ids = set(NORMALIZER_PROFILE_BUILTIN_IDS.values())
     matches = []
     for raw in candidates:
-        try:
-            entry = normalize_normalizer_profile_entry(raw)
-        except (TypeError, ValueError):
-            continue
+        if isinstance(raw, dict) and raw.get("id") in builtin_ids and isinstance(raw.get("profile"), dict):
+            try:
+                entry = {"id": raw["id"], "profile": normalize_normalizer_profile(raw["profile"])}
+            except (TypeError, ValueError):
+                continue
+        else:
+            try:
+                entry = normalize_normalizer_profile_entry(raw)
+            except (TypeError, ValueError):
+                continue
         if normalizer_profile_identity(entry["profile"]) == identity:
             matches.append(entry)
     return matches[0] if len(matches) == 1 else None
@@ -9264,6 +10113,48 @@ def _cover_mime_type(path):
     if signature.startswith(b"\x89PNG\r\n\x1a\n"):
         return "image/png"
     return None
+
+
+def _discard_export_cover(snapshot):
+    """Ошибка уборки обложки не должна менять результат записи аудио."""
+    if snapshot is not None:
+        try:
+            snapshot.unlink(missing_ok=True)
+        except OSError as exc:
+            logging.warning("Не удалось удалить временную обложку %s: %s", snapshot, exc)
+
+
+def _snapshot_export_cover(cover):
+    """Копирует открытую обычную обложку в закрытый временный файл операции."""
+    if not cover:
+        return None
+    snapshot = None
+    try:
+        source_path = Path(cover).expanduser()
+        # Неблокирующее открытие позволяет проверить тип через тот же дескриптор.
+        # На обычные файлы O_NONBLOCK не влияет; в Windows этого флага нет.
+        with open(source_path, "rb", opener=lambda path, flags: os.open(
+            path, flags | getattr(os, "O_NONBLOCK", 0)
+        )) as source:
+            before = os.fstat(source.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError("обложка должна быть обычным файлом")
+            SESSION_TEMP_DIR.mkdir(parents=True, exist_ok=True)
+            suffix = source_path.suffix.lower()
+            with tempfile.NamedTemporaryFile(
+                prefix="cover_", suffix=suffix if suffix in {".jpg", ".jpeg", ".png"} else ".img",
+                dir=SESSION_TEMP_DIR, delete=False,
+            ) as output:
+                snapshot = Path(output.name)
+                shutil.copyfileobj(source, output)
+            after = os.fstat(source.fileno())
+            if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                raise ValueError("обложка изменилась во время чтения")
+        return snapshot
+    except (OSError, ValueError, TypeError) as exc:
+        _discard_export_cover(snapshot)
+        logging.warning("Обложка пропущена %s: %s", cover, exc)
+        return None
 
 
 def _m4b_cover_codec(path):
@@ -9561,7 +10452,7 @@ def normalize_output_filename(value, output_format, fallback="direct_output"):
 
 
 def remove_cache_index_files(cache_dir):
-    """Удаляет рабочий индекс кэша, резервную копию и временные снимки."""
+    """Очищает выбранный индекс кэша и удаляет временные JSON-снимки."""
     cache_dir = Path(cache_dir)
     if get_active_cache_backend(cache_dir) == "sqlite":
         index = acquire_sqlite_cache_index(cache_dir)
@@ -9570,9 +10461,10 @@ def remove_cache_index_files(cache_dir):
         finally:
             release_sqlite_cache_index(index)
         return
+    # Пустой JSON сохраняет выбор формата: без него вернулся бы оставленный
+    # после переключения SQLite-индекс с уже удалёнными записями.
+    write_cache_index_atomic(cache_dir, {})
     for pattern in (
-        "sentence_cache.json",
-        "sentence_cache.json.bak",
         "sentence_cache.json.tmp",
         ".sentence_cache.json.*.tmp",
     ):
@@ -9653,10 +10545,6 @@ def write_cache_index_atomic(cache_dir, cache):
     """Атомарно публикует индекс и зеркальную валидную ``.bak``-копию."""
     cache_dir = Path(cache_dir)
     cache = validate_cache_index(cache)
-    if not cache:
-        remove_cache_index_files(cache_dir)
-        return
-
     cache_dir.mkdir(parents=True, exist_ok=True)
     index_path = cache_dir / "sentence_cache.json"
     backup_path = index_path.with_suffix(index_path.suffix + ".bak")
@@ -9672,15 +10560,14 @@ def write_cache_index_atomic(cache_dir, cache):
             file.flush()
             os.fsync(file.fileno())
         os.replace(temp_path, index_path)
-        try:
-            # Для кэша резервная копия должна отражать уже подтверждённое
-            # состояние. Иначе восстановление могло воскресить удалённые ключи.
-            # Пишем её через отдельный временный файл: авария во время copy2
-            # оставит предыдущую валидную .bak, а не обрезанную копию.
-            shutil.copy2(index_path, backup_temp_path)
-            os.replace(backup_temp_path, backup_path)
-        except OSError as exc:
-            logging.warning("Не удалось обновить резервную копию кэша: %s", exc)
+        _fsync_cache_directory(cache_dir)
+        # Аудио можно удалять только после устойчивой публикации обеих копий:
+        # устаревшая .bak иначе восстановила бы ссылки на уже удалённые файлы.
+        shutil.copy2(index_path, backup_temp_path)
+        with open(backup_temp_path, "r+b") as file:
+            os.fsync(file.fileno())
+        os.replace(backup_temp_path, backup_path)
+        _fsync_cache_directory(cache_dir)
     finally:
         temp_path.unlink(missing_ok=True)
         backup_temp_path.unlink(missing_ok=True)
@@ -9766,14 +10653,16 @@ class _CacheWriterLease:
     def close(self):
         if self.file.closed:
             return
-        if os.name == "nt":
-            import msvcrt
-            self.file.seek(0)
-            msvcrt.locking(self.file.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(self.file.fileno(), fcntl.LOCK_UN)
-        self.file.close()
+        try:
+            if os.name == "nt":
+                import msvcrt
+                self.file.seek(0)
+                msvcrt.locking(self.file.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.file.fileno(), fcntl.LOCK_UN)
+        finally:
+            self.file.close()
 
 
 def cache_record_matches_search(key, metadata, query):
@@ -9893,6 +10782,9 @@ class SQLiteCacheIndex:
         self._closing = False
         self._pending = {}
         self._pending_versions = {}
+        # Receipt-free publications retain only bounded audio checks and
+        # predecessor names, never another copy of the metadata overlay.
+        self._unprotected_publications = {}
         self._pending_bytes = 0
         self._pending_operations = 0
         self._sequence = 0
@@ -10100,13 +10992,18 @@ class SQLiteCacheIndex:
                     break
                 yield removed
 
-    def publish_audio(self, key, prepared_path, metadata):
-        """Publish a checked generation with an independent fsynced intent."""
+    def publish_audio(self, key, prepared_path, metadata, *, take_ownership=False, journal=True):
+        """Publish checked audio; owned cache temporaries can be moved.
+
+        The default preserves the input and writes a durable recovery receipt.
+        Without a receipt, pending metadata may be lost after a process crash.
+        """
         if not self.runtime:
             raise RuntimeError("audio publication requires an active runtime index")
         key = self._check_key(key)
         serialized = self._serialize(metadata)
-        return self._request("publish_audio", key, Path(prepared_path), serialized)
+        return self._request("publish_audio", key, Path(prepared_path), serialized,
+                             bool(take_ownership), bool(journal))
 
     def replace_audio_file(self, file_name, prepared_path, codec, expected_signature=None):
         """Switch all references through generation publication; retain old bytes."""
@@ -10316,6 +11213,7 @@ class SQLiteCacheIndex:
         previous = self._pending.get(key)
         previous_size = 0 if previous is None else previous[2]
         if (self._pending_operations >= self.max_pending_operations
+                or len(self._unprotected_publications) >= self.max_pending_operations
                 or self._pending_bytes - previous_size + size > self.max_pending_bytes):
             self._flush(connection)
             previous_size = 0
@@ -10377,24 +11275,42 @@ class SQLiteCacheIndex:
         self._last_intent_timestamp = max(time.time_ns(), self._last_intent_timestamp + 1)
         return self._intent_dir / (str(self._last_intent_timestamp) + "_" + generation + ".json")
 
-    def _publish_audio(self, connection, key, prepared_path, record):
+    def _publish_audio(self, connection, key, prepared_path, record, take_ownership=False, journal=True):
         if self._intent_dir.is_symlink() or (self.cache_dir / "audio").is_symlink():
             raise ValueError("cache audio and intents must not be symbolic links")
         prepared_path = Path(prepared_path)
         if prepared_path.is_symlink():
             raise ValueError("prepared audio must not be a symbolic link")
-        _validate_complete_ogg_audio_file(prepared_path)
-        self._intent_dir.mkdir(parents=True, exist_ok=True)
         audio_dir = self.cache_dir / "audio"
+        if take_ownership:
+            if (prepared_path.parent.resolve() != audio_dir
+                    or not re.fullmatch(r"prepared_[0-9a-f]{32}\.ogg", prepared_path.name)
+                    or not prepared_path.is_file()):
+                raise ValueError("owned audio must be a prepared cache temporary")
+            prepared_path = audio_dir / prepared_path.name
+        _validate_complete_ogg_audio_file(prepared_path)
+        # A protected successor must never name a predecessor whose version
+        # exists only in RAM. Commit its bounded batch before writing a receipt.
+        if journal and self._unprotected_publications:
+            self._flush(connection)
+        previous_record = self._get_record(connection, key)
+        previous_name = (json.loads(previous_record).get("file_name")
+                         if previous_record is not None else None)
+        if journal:
+            self._intent_dir.mkdir(parents=True, exist_ok=True)
         audio_dir.mkdir(parents=True, exist_ok=True)
         generation = uuid.uuid4().hex
         filename = hashlib.md5(key.encode("utf-8")).hexdigest() + "_" + generation + ".ogg"
         destination = audio_dir / filename
         owned_prepared = audio_dir / (".prepared_" + generation + ".ogg")
-        intent_path = self._new_intent_path(generation)
+        intent_path = self._new_intent_path(generation) if journal else None
         durable_intent = False
+        renamed = stored = False
         try:
-            shutil.copyfile(prepared_path, owned_prepared)
+            if take_ownership:
+                os.replace(prepared_path, owned_prepared)
+            else:
+                shutil.copyfile(prepared_path, owned_prepared)
             _validate_complete_ogg_audio_file(owned_prepared)
             # Windows _commit требует дескриптор с правом записи.
             with open(owned_prepared, "r+b") as file:
@@ -10403,33 +11319,52 @@ class SQLiteCacheIndex:
             metadata = json.loads(record)
             metadata["file_name"] = filename
             serialized = self._serialize(metadata)
-            previous_record = self._get_record(connection, key)
             intent = {"schema": 1, "key": key, "metadata": metadata,
                       "file_name": filename, "prepared_name": owned_prepared.name,
                       "byte_size": owned_prepared.stat().st_size,
                       "sha256": _cache_file_sha256(owned_prepared),
                       "version": generation, "expected_previous": self._version(connection, key),
-                      "previous_file_name": (json.loads(previous_record).get("file_name")
-                                             if previous_record is not None else None),
+                      "previous_file_name": previous_name,
                       "created_ns": time.time_ns()}
-            _write_cache_json_durable(intent_path, intent)
-            durable_intent = True
+            if journal:
+                _write_cache_json_durable(intent_path, intent)
+                durable_intent = True
             os.replace(owned_prepared, destination)
+            renamed = True
             _fsync_cache_directory(audio_dir)
-            self._store(connection, key, serialized, generation)
+            try:
+                self._store(connection, key, serialized, generation)
+            finally:
+                # A lost reply can occur after enqueue. Keep that generation
+                # and its retirement evidence whenever the overlay accepted it.
+                stored = (self._pending_versions.get(key) == generation
+                          and self._pending.get(key, (None, None))[1] == serialized)
+                if stored and not journal:
+                    self._unprotected_publications[generation] = {
+                        name: intent[name] for name in
+                        ("key", "file_name", "byte_size", "sha256")}
+                    # Historical metadata may contain an arbitrarily large
+                    # JSON value here; retirement needs only canonical names.
+                    self._unprotected_publications[generation]["previous_file_name"] = (
+                        previous_name if isinstance(previous_name, str)
+                        and re.fullmatch(r"[0-9a-f]{32}(?:_[0-9a-f]{32})?\.ogg", previous_name)
+                        else None)
             return destination
         except BaseException as exc:
             # The control-file helper may publish the complete receipt and
             # then fail its directory fsync. Retain the prepared generation in
             # that case so explicit local recovery can finish publication.
-            if not durable_intent and intent_path.is_file() and not intent_path.is_symlink():
+            if (not durable_intent and intent_path is not None
+                    and intent_path.is_file() and not intent_path.is_symlink()):
                 durable_intent = True
-            if durable_intent:
+            if durable_intent or stored:
                 raise CachePublicationError(str(exc), key=key, published_path=destination) from exc
             raise
         finally:
             if not durable_intent:
                 owned_prepared.unlink(missing_ok=True)
+                if renamed and not stored:
+                    destination.unlink(missing_ok=True)
 
     def _intent_paths(self):
         if self._intent_dir.is_symlink():
@@ -10600,6 +11535,11 @@ class SQLiteCacheIndex:
         event_count = self._pending_operations
         prefix = self._sequence
         versions = {key: self._pending_versions[key] for key, _ in batch}
+        unprotected = tuple(self._unprotected_publications.values())
+        for publication in unprotected:
+            record = self._pending[publication["key"]][1]
+            if record is not None and json.loads(record).get("file_name") == publication["file_name"]:
+                self._checked_intent_audio(publication)
         try:
             connection.execute("BEGIN IMMEDIATE")
             for key, (_, record, _) in batch:
@@ -10615,6 +11555,11 @@ class SQLiteCacheIndex:
                 connection.execute("INSERT INTO meta VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                                    (self._version_key(key), versions[key]))
             if self.runtime:
+                for publication in unprotected:
+                    previous_name = publication["previous_file_name"]
+                    if (isinstance(previous_name, str)
+                            and re.fullmatch(r"[0-9a-f]{32}(?:_[0-9a-f]{32})?\.ogg", previous_name)):
+                        connection.execute("INSERT OR IGNORE INTO retired_audio VALUES (?)", (previous_name,))
                 for intent_path in self._intent_paths() or ():
                     try:
                         intent_key, intent = self._load_intent(intent_path)
@@ -10636,6 +11581,7 @@ class SQLiteCacheIndex:
                 self._pending_versions.pop(key, None)
                 self._pending_bytes -= size
         self._pending_operations -= event_count
+        self._unprotected_publications.clear()
         if cleanup_intents:
             self._cleanup_committed_intents(connection)
             self._prune_deleted_versions(connection, [(key, versions[key]) for key, (_, record, _) in batch if record is None])
@@ -10919,6 +11865,8 @@ class SQLiteCacheIndex:
 
     def _dispatch(self, connection, operation, args):
         if operation == "replace_audio_file":
+            if not self.runtime:
+                raise RuntimeError("audio replacement requires a runtime SQLite cache index")
             filename, prepared, codec = args
             self._flush(connection)
             cursor, published, published_size, published_digest = None, None, None, None
@@ -11204,6 +12152,8 @@ class SQLiteCacheIndex:
         if operation == "export_json":
             return self._export_json_snapshot(connection, *args)
         if operation == "close":
+            # Сохраняем pending до закрытия: при ошибке диска/БД соединение
+            # остаётся открытым, чтобы вызывающий код мог повторить flush/close.
             self._flush(connection)
             connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             connection.close()
@@ -11329,6 +12279,8 @@ def stage_sqlite_cache_metadata(source_json, destination, *, batch_size=100,
         os.fsync(file.fileno())
     os.link(staged, destination)
     staged.unlink()
+    for suffix in (".writer.lock", "-wal", "-shm"):
+        Path(str(staged) + suffix).unlink(missing_ok=True)
     if os.name != "nt":
         descriptor = os.open(destination.parent, os.O_RDONLY)
         try:
@@ -11717,7 +12669,8 @@ def switch_sqlite_cache_to_json(cache_dir):
 
     A checked SQLite backup precedes the exact JSON export. Its writer lease is
     kept until the authority marker has been durably removed. The database and
-    audio remain available; later migration must explicitly rebuild that database.
+    audio remain on disk. JSON becomes authoritative, and returning to SQLite
+    requires an explicit rebuild from the selected JSON snapshot.
     """
     requested = Path(cache_dir).expanduser().absolute()
     if requested.is_symlink():
@@ -12361,12 +13314,25 @@ def clear_cache_storage(cache_dir):
     audio_dir.mkdir(parents=True, exist_ok=True)
 
 
+def _zip_destination(destination, *, outside=None):
+    """Дополняет имя ZIP и проверяет саму запись каталога перед сохранением."""
+    raw_destination = Path(destination).expanduser()
+    if raw_destination.suffix.lower() != ".zip":
+        raw_destination = raw_destination.with_name(raw_destination.name + ".zip")
+    destination = raw_destination.parent.resolve() / raw_destination.name
+    if destination.is_symlink():
+        raise ValueError("Путь назначения ZIP не может быть символической ссылкой")
+    if outside is not None and destination.is_relative_to(Path(outside).resolve()):
+        raise ValueError("ZIP-архив нельзя сохранять внутрь самой папки кэша.")
+    return destination
+
+
 def create_zip_archive_atomic(source_dir, destination, *, file_overrides=None,
                               include_path=None, skip_symlinks=False,
                               verify_sources=False, cancelled=None, progress=None):
     """Создаёт ZIP без служебных файлов macOS и публикует одной заменой."""
     source_dir = Path(source_dir).resolve()
-    destination = Path(destination).expanduser().with_suffix(".zip").resolve()
+    destination = _zip_destination(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     temp_base = destination.with_name(
         f".{destination.stem}.{uuid.uuid4().hex}.tmp"
@@ -12858,7 +13824,10 @@ def _create_ffmpeg_concat_manifest(audio_files):
         ) as manifest:
             list_path = Path(manifest.name)
             for audio_path in audio_files:
-                safe_path = Path(audio_path).resolve().as_posix().replace("'", "'\\''")
+                resolved = Path(audio_path).resolve().as_posix()
+                if any(ch in resolved for ch in ("\r", "\n", "\x00")):
+                    raise ValueError(f"Недопустимый перенос строки или NUL в пути аудио: {audio_path!r}")
+                safe_path = resolved.replace("'", "'\\''")
                 manifest.write(f"file '{safe_path}'\n")
         return list_path
     except Exception:
@@ -12931,6 +13900,7 @@ def _probe_audio_stream_profile(path):
         completed = subprocess.run(
             command,
             check=True,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -13250,9 +14220,8 @@ def _select_merge_audio_profile(
         bitrates = [
             profile.get("bitrate")
             for profile in profiles
-            if profile.get("codec") not in {
-                "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_f32le", "pcm_f64le"
-            }
+            if not str(profile.get("codec") or "").startswith("pcm_")
+            and profile.get("codec") not in {"flac", "alac"}
         ]
         selected_bitrate = (
             f"{round(bitrates[0] / 1000)}k"
@@ -13464,7 +14433,7 @@ def _run_ffmpeg_stream_copy_concat(
         f".audio_{uuid.uuid4().hex}.tmp{out_path.suffix}"
     )
     command = [
-        get_ffmpeg_path(), "-y", "-hide_banner", "-loglevel", "error",
+        get_ffmpeg_path(), "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
         "-i", str(sources[0]),
         "-map", "0:a:0", "-vn", "-sn", "-dn",
         "-map_metadata", "-1", "-map_chapters", "-1",
@@ -13486,6 +14455,7 @@ def _run_ffmpeg_stream_copy_concat(
                 raise InterruptedError("Сборка остановлена пользователем")
             process = subprocess.Popen(
                 command,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=stderr_file,
                 startupinfo=startupinfo,
@@ -13542,7 +14512,7 @@ def _ffmpeg_audio_effect_filters(
     speed = float(speed)
     sample_rate = max(1, int(sample_rate))
     if pitch != 1.0:
-        filters.append(f"asetrate={int(sample_rate * pitch)}")
+        filters.append(f"asetrate={max(1, int(round(sample_rate * pitch)))}")
         filters.extend(AudioEffects._atempo_filters(1 / pitch))
         # asetrate меняет заявленную частоту потока; после изменения тона
         # возвращаем заданную частоту обработки.
@@ -13550,8 +14520,10 @@ def _ffmpeg_audio_effect_filters(
     if speed != 1.0:
         filters.extend(AudioEffects._atempo_filters(speed))
     if echo:
+        clamped_delay = max(1, min(90000, int(echo_delay)))
+        clamped_decay = max(0.01, min(1.0, float(echo_decay)))
         filters.append(
-            f"aecho=0.8:0.8:{int(echo_delay)}:{float(echo_decay)}"
+            f"aecho=0.8:0.8:{clamped_delay}:{clamped_decay}"
         )
         # aecho может вернуть короткий последний кадр без заполнения,
         # необходимого libmp3lame. PCM-проход с прежней частотой обеспечивает
@@ -13814,12 +14786,12 @@ def _timecode_timeline_from_samples(
     if any(value < 1 for value in sizes) or sum(sizes) != len(sources):
         raise ValueError("число фрагментов глав не совпадает с аудиосборкой")
     sample_rate = int(sample_rate)
-    between = round(sample_rate * _normalized_pause_milliseconds(pause_ms) / 1000.0)
+    between = (sample_rate * _normalized_pause_milliseconds(pause_ms) + 500) // 1000
     start_pause = round(sample_rate * _normalized_pause_milliseconds(pause_start_ms) / 1000.0)
     end_pause = round(sample_rate * _normalized_pause_milliseconds(pause_end_ms) / 1000.0)
     tempo_scale = 1.0 / float(speed)
     if float(pitch) != 1.0:
-        tempo_scale *= float(pitch) * sample_rate / max(1, int(sample_rate * float(pitch)))
+        tempo_scale *= float(pitch) * sample_rate / max(1, int(round(sample_rate * float(pitch))))
     cursor = 0
     offset = 0
     result = []
@@ -13839,7 +14811,7 @@ def _timecode_timeline_from_samples(
                        "end": cursor / sample_rate * tempo_scale})
         offset += size
     if output_samples is not None:
-        result[-1]["end"] = output_samples / sample_rate
+        result[-1]["end"] = max(result[-1]["start"], output_samples / sample_rate)
     for row in result:
         row["duration"] = max(0.0, row["end"] - row["start"])
     return tuple(result)
@@ -13886,7 +14858,7 @@ class _BatchedAudioFeeder:
                 sources, ranges = zip(*batch)
                 measure_samples = self.source_sample_counts is not None
                 command = [
-                    get_ffmpeg_path(), "-hide_banner", "-nostats", "-loglevel",
+                    get_ffmpeg_path(), "-nostdin", "-hide_banner", "-nostats", "-loglevel",
                     "info" if measure_samples else "error",
                 ]
                 command.extend(_ffmpeg_merge_inputs(sources, ranges))
@@ -14123,7 +15095,7 @@ def _export_merged_audio_ffmpeg(
         sample_rate=sample_rate,
     )
     command = [
-        get_ffmpeg_path(), "-y", "-hide_banner", "-nostats", "-loglevel",
+        get_ffmpeg_path(), "-nostdin", "-y", "-hide_banner", "-nostats", "-loglevel",
         "info" if make_timecodes or _source_sample_counts is not None and not batched_decode else "error",
     ]
     if batched_decode:
@@ -14149,7 +15121,9 @@ def _export_merged_audio_ffmpeg(
     if xiph_metadata_path:
         command.extend(["-f", "ffmetadata", "-i", str(xiph_metadata_path)])
     if has_cover:
-        command.extend(["-i", str(Path(cover).resolve())])
+        cover_input_index = len(command) + 1
+        # Снимок входа будет создан после проверок, внутри общего try/finally.
+        command.extend(["-i", ""])
     elif cover and Path(cover).is_file() and fmt in {"wav", "m4b"}:
         logging.warning(
             "Обложка пропущена для %s: формат %s не поддерживает JPEG/PNG "
@@ -14185,9 +15159,7 @@ def _export_merged_audio_ffmpeg(
         ]
     )
     if has_cover:
-        cover_codec = (
-            "mjpeg" if fmt == "mp3" else _m4b_cover_codec(Path(cover))
-        )
+        cover_codec = "mjpeg"
         command.extend(
             [
                 "-map",
@@ -14262,8 +15234,16 @@ def _export_merged_audio_ffmpeg(
 
     process = None
     feeder = None
+    cover_snapshot = None
     attempt_source_sample_counts = [] if _source_sample_counts is not None else None
     try:
+        if has_cover:
+            cover_snapshot = _snapshot_export_cover(cover)
+            if cover_snapshot is None:
+                raise ValueError("Не удалось прочитать обложку для экспорта")
+            command[cover_input_index] = str(cover_snapshot)
+            if fmt == "m4a":
+                command[command.index("-c:v") + 1] = _m4b_cover_codec(cover_snapshot)
         _validate_windows_command_length(command)
         with tempfile.TemporaryFile() as stderr_file:
             if cancelled and cancelled():
@@ -14376,7 +15356,7 @@ def _export_merged_audio_ffmpeg(
             bitrate_mode=bitrate_mode, pause_ms=pause_ms,
             pause_start_ms=pause_start_ms, pause_end_ms=pause_end_ms,
             speed=speed, pitch=pitch, echo=echo, echo_delay=echo_delay,
-            echo_decay=echo_decay, tags=tags, cover=cover,
+            echo_decay=echo_decay, tags=tags, cover=cover_snapshot or cover,
             sample_rate=sample_rate, channels="mono" if channels == 1 else "stereo", cancelled=cancelled,
             _probed_profiles=probed_profiles, faststart=faststart,
             source_ranges=normalized_ranges, _source_sample_counts=_source_sample_counts,
@@ -14395,6 +15375,7 @@ def _export_merged_audio_ffmpeg(
         temp_path.unlink(missing_ok=True)
         if xiph_metadata_path is not None:
             xiph_metadata_path.unlink(missing_ok=True)
+        _discard_export_cover(cover_snapshot)
 
 
 def _export_single_audio_ffmpeg(
@@ -14438,6 +15419,7 @@ def _probe_audio_duration(path):
                 "-of", "json", str(Path(path)),
             ],
             check=True,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -14456,6 +15438,48 @@ def _probe_audio_duration(path):
     except (OSError, subprocess.SubprocessError, TypeError, ValueError,
             KeyError, json.JSONDecodeError):
         return 0.0
+
+
+def _source_audio_file_signature(path):
+    """Отличает опубликованное аудио от изменённого или заменённого файла."""
+    try:
+        stat = Path(path).stat()
+        if not Path(path).is_file() or stat.st_size <= 0:
+            return None
+        return [stat.st_size, stat.st_mtime_ns, stat.st_ino, stat.st_dev]
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def measure_source_output_duration(record, cached=None):
+    """Читает метаданные готового выхода; вызывается только вне потока Tk.
+
+    Неизменённый файл использует сохранённое измерение. Подмена файла во время
+    ffprobe и недоступная длительность оставляют оценку текста без изменений.
+    """
+    if not isinstance(record, dict):
+        return None
+    try:
+        path = str(Path(record["path"]).expanduser().resolve())
+        signature = _source_audio_file_signature(path)
+        members = tuple(str(value) for value in record.get("file_ids", ()))
+        if signature is None or not members:
+            return None
+        seconds = 0.0
+        if isinstance(cached, dict) and cached.get("signature") == signature:
+            seconds = _finite_nonnegative_float(cached.get("seconds"), default=0.0)
+        if seconds <= 0:
+            seconds = _finite_nonnegative_float(_probe_audio_duration(path), default=0.0)
+        if seconds <= 0 or _source_audio_file_signature(path) != signature:
+            return None
+        return {
+            "path": path, "signature": signature, "seconds": seconds,
+            "file_ids": members, "kind": record.get("kind", "file"),
+            "target_index": int(record.get("target_index", 0)),
+        }
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+        logging.debug("Не удалось измерить длительность выхода", exc_info=True)
+        return None
 
 
 def _ffprobe_time_value(value, *, time_base=None):
@@ -14804,6 +15828,7 @@ def probe_m4b_chapters(path, *, timeout=30):
         result = subprocess.run(
             command,
             check=True,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -14859,6 +15884,7 @@ def _run_ffmpeg_checked(command, *, out_path=None, cancelled=None,
         try:
             process = subprocess.Popen(
                 [str(part) for part in command],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=stderr_file,
                 startupinfo=startupinfo,
@@ -14896,6 +15922,85 @@ def _run_ffmpeg_checked(command, *, out_path=None, cancelled=None,
             if process is not None and process.poll() is None:
                 process.kill()
                 process.wait()
+
+
+def _set_m4b_chapter_language(path, language):
+    """Записывает язык QuickTime-глав в готовом временном M4B.
+
+    FFmpeg создаёт текстовый chapter track внутри MOV muxer, после применения
+    ``-metadata:s``. Поэтому язык этой дорожки задаётся в её ``mdhd`` перед
+    атомарной публикацией. Размеры атомов, главы и байты аудио не меняются;
+    ``mdat`` пропускается через seek без чтения или копирования книги.
+    """
+    language = normalize_m4b_audio_language(language)
+    packed_language = struct.pack(
+        ">H", sum((ord(letter) - 96) << shift
+                  for letter, shift in zip(language, (10, 5, 0)))
+    )
+    with open(path, "r+b") as file:
+        size = file.seek(0, os.SEEK_END)
+
+        def boxes(start, end):
+            position = start
+            while position < end:
+                if end - position < 8:
+                    raise ValueError("Повреждён заголовок атома M4B")
+                file.seek(position)
+                header = file.read(8)
+                if len(header) != 8:
+                    raise ValueError("Не удалось прочитать атом M4B")
+                length, kind = struct.unpack(">I4s", header)
+                header_size = 8
+                if length == 1:
+                    extended = file.read(8)
+                    if len(extended) != 8:
+                        raise ValueError("Повреждён размер атома M4B")
+                    length = struct.unpack(">Q", extended)[0]
+                    header_size = 16
+                elif length == 0:
+                    length = end - position
+                if length < header_size or length > end - position:
+                    raise ValueError("Размер атома M4B выходит за границы файла")
+                yield kind, position + header_size, position + length
+                position += length
+
+        offsets = []
+        for kind, start, end in boxes(0, size):
+            if kind != b"moov":
+                continue
+            for kind, start, end in boxes(start, end):
+                if kind != b"trak":
+                    continue
+                for kind, start, end in boxes(start, end):
+                    if kind != b"mdia":
+                        continue
+                    handler = header = None
+                    for kind, start, end in boxes(start, end):
+                        if kind == b"hdlr":
+                            if end - start < 12:
+                                raise ValueError("Повреждён обработчик дорожки M4B")
+                            file.seek(start + 8)
+                            handler = file.read(4)
+                        elif kind == b"mdhd":
+                            header = (start, end)
+                    if handler == b"text":
+                        if header is None:
+                            raise ValueError("У дорожки глав M4B отсутствует mdhd")
+                        start, end = header
+                        file.seek(start)
+                        version = file.read(1)
+                        if version not in (b"\x00", b"\x01"):
+                            raise ValueError("Неизвестная версия mdhd в M4B")
+                        offset = start + (32 if version == b"\x01" else 20)
+                        if offset + 4 > end:
+                            raise ValueError("Повреждён заголовок языка глав M4B")
+                        offsets.append(offset)
+        # Проверяем всю структуру до первой записи, чтобы ошибка разбора не
+        # оставляла частично исправленный заголовок даже во временном файле.
+        for offset in offsets:
+            file.seek(offset)
+            file.write(packed_language)
+    return len(offsets)
 
 
 def _export_m4b_ffmpeg(
@@ -15099,7 +16204,9 @@ def _export_m4b_ffmpeg(
         f".m4b_{uuid.uuid4().hex}.tmp{out_path.suffix or '.m4b'}"
     )
     source_sample_counts = []
+    cover_snapshot = None
     try:
+        cover_snapshot = _snapshot_export_cover(cover)
         if temp_m4a is not None:
             # Кодирование может занять гораздо больше времени, чем проверка.
             # Переключаем полосу в неопределённый режим и поддерживаем сигнал от
@@ -15168,6 +16275,7 @@ def _export_m4b_ffmpeg(
         timeline = build_timecode_timeline(
             chapter_items, pause_ms=pause_ms,
             pause_start_ms=pause_start_ms, pause_end_ms=pause_end_ms,
+            sample_rate=sample_rate,
         )
         ffmetadata_tags = dict(tags or {})
         # ``disk`` обозначает имя атома QuickTime и не является ключом метаданных
@@ -15190,17 +16298,16 @@ def _export_m4b_ffmpeg(
         )
 
         command = [
-            get_ffmpeg_path(), "-y", "-hide_banner", "-loglevel", "error",
+            get_ffmpeg_path(), "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
             "-i", str(encoded_audio), "-f", "ffmetadata", "-i", str(metadata_path),
         ]
-        cover_path = Path(cover).expanduser() if cover else None
-        if cover_path and cover_path.is_file():
+        cover_path = cover_snapshot
+        has_cover = cover_path is not None
+        if has_cover:
             # Каждый входной адрес должен идти до параметров вывода. Если
             # добавить этот ``-i`` после ``-map``, FFmpeg сочтёт следующие
             # параметры входными; на некоторых сборках это приводит к ошибке.
-            command.extend(["-i", str(cover_path.resolve())])
-        elif cover:
-            logging.warning("Обложка M4B не найдена: %s", cover)
+            command.extend(["-i", str(cover_path)])
         command.extend([
             "-map", "0:a:0", "-map_metadata", "1", "-map_chapters", "1",
             "-c:a", "copy",
@@ -15209,7 +16316,7 @@ def _export_m4b_ffmpeg(
             "-metadata:s:a:0", f"language={m4b_language}",
             "-movflags", "+faststart",
         ])
-        if cover_path and cover_path.is_file():
+        if has_cover:
             command.extend([
                 "-map", "2:v:0", "-c:v", _m4b_cover_codec(cover_path),
                 "-disposition:v:0", "attached_pic",
@@ -15244,6 +16351,9 @@ def _export_m4b_ffmpeg(
         _run_ffmpeg_checked(command, **checked_kwargs)
         if cancelled and cancelled():
             raise InterruptedError("Сборка остановлена пользователем")
+        _set_m4b_chapter_language(temp_out, m4b_language)
+        if cancelled and cancelled():
+            raise InterruptedError("Сборка остановлена пользователем")
         os.replace(temp_out, out_path)
         if timecodes and timecodes.get("enabled"):
             # Этот же окончательный список уже записан в ffmetadata. Начало
@@ -15259,6 +16369,7 @@ def _export_m4b_ffmpeg(
         notify_progress(progress_total, progress_total, "M4B: готово")
         return out_path
     finally:
+        _discard_export_cover(cover_snapshot)
         if temp_m4a is not None:
             temp_m4a.unlink(missing_ok=True)
         metadata_path.unlink(missing_ok=True)
@@ -15792,10 +16903,13 @@ def _transcode_cache_audio_to_opus(path, publish_lock=None):
         result = subprocess.run(
             [
                 get_ffmpeg_path(),
-                "-y", "-v", "error",
-                "-i", str(path),
+                "-nostdin", "-y", "-v", "error",
+                "-i", str(path.resolve()),
                 "-map", "0:a:0", "-vn", "-sn", "-dn",
                 "-map_metadata", "-1",
+                # Vorbis может начинаться с положительного PTS после задержки
+                # декодера; Opus должен сохранить только доступные PCM-отсчёты.
+                "-af", "asetpts=N/SR/TB",
                 "-ar", str(CACHE_AUDIO_SAMPLE_RATE),
                 "-ac", str(CACHE_AUDIO_CHANNELS),
                 "-c:a", CACHE_AUDIO_FFMPEG_CODEC,
@@ -15806,8 +16920,10 @@ def _transcode_cache_audio_to_opus(path, publish_lock=None):
                 "-threads", "1",
                 str(converted_path),
             ],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
+            timeout=120,
             startupinfo=startupinfo,
         )
         if (
@@ -17775,6 +18891,9 @@ DEFAULT_CONFIG = {
     # делятся по целым границам TXT на тома по 23:50, сохраняя существующие
     # виртуальные и ручные границы групп.
     "source_m4b_auto_split_long": True,
+    # Корневые подпапки задают группы склейки и M4B. Выключение разрешает
+    # плоское разбиение; уже принятый виртуальный план имеет приоритет.
+    "synthesis_m4b_preserve_physical_groups": True,
     "include_subdirs": False,
     "mirror_source_tree": True,
     "audio_profiles": [],
@@ -17822,6 +18941,7 @@ DEFAULT_CONFIG = {
 
     "use_cache": True,
     "cache_save_frequency": 100,
+    "cache_publication_journal": True,
     "cache_page_size": 1000,
     "enable_cache_lru": False,
     "enable_cache_ttl": False,
@@ -17901,12 +19021,14 @@ def normalize_config(config):
     boolean_keys = (
         "api_steps_enabled", "cache_include_steps", "auto_trim_silence",
         "auto_plus", "auto_abbreviations", "auto_short_words", "use_cache",
+        "cache_publication_journal",
         "normalizer_enabled", "glossary_enabled",
         "enable_cache_lru", "enable_cache_ttl", "fx_echo",
         "export_apply_fx", "export_fx_echo",
         "export_parallel_enabled",
         "synthesis_m4b_reflow_actual_duration",
         "source_m4b_auto_split_long",
+        "synthesis_m4b_preserve_physical_groups",
         "direct_save", "direct_force", "direct_autoplay",
         "skip_existing", "import_single_file",
         "include_subdirs", "mirror_source_tree",
@@ -17939,7 +19061,10 @@ def normalize_config(config):
 
     for key, minimum in int_minimums.items():
         try:
-            value = int(float(normalized.get(key, DEFAULT_CONFIG[key])))
+            raw_val = normalized.get(key, DEFAULT_CONFIG[key])
+            if isinstance(raw_val, bool):
+                raise ValueError
+            value = int(float(raw_val))
             if value < minimum:
                 raise ValueError
             normalized[key] = value
@@ -17954,7 +19079,10 @@ def normalize_config(config):
 
     for key, minimum in float_minimums.items():
         try:
-            value = float(normalized.get(key, DEFAULT_CONFIG[key]))
+            raw_val = normalized.get(key, DEFAULT_CONFIG[key])
+            if isinstance(raw_val, bool):
+                raise ValueError
+            value = float(raw_val)
             if value < minimum or value != value or value in (float("inf"), float("-inf")):
                 raise ValueError
             normalized[key] = value
@@ -17966,14 +19094,26 @@ def normalize_config(config):
             normalized[key] = DEFAULT_CONFIG[key]
 
     try:
-        silence_threshold = float(
-            normalized.get("silence_threshold", DEFAULT_CONFIG["silence_threshold"])
-        )
+        raw_threshold = normalized.get("silence_threshold", DEFAULT_CONFIG["silence_threshold"])
+        if isinstance(raw_threshold, bool):
+            raise ValueError
+        silence_threshold = float(raw_threshold)
         if not math.isfinite(silence_threshold):
             raise ValueError
         normalized["silence_threshold"] = silence_threshold
     except (TypeError, ValueError, OverflowError):
         normalized["silence_threshold"] = DEFAULT_CONFIG["silence_threshold"]
+
+    try:
+        normalized["api_steps"] = resolve_api_steps(
+            {"api_steps_enabled": True, "api_steps": normalized.get("api_steps", DEFAULT_CONFIG["api_steps"])}
+        )
+    except (TypeError, ValueError):
+        logging.warning(
+            "Некорректное значение api_steps=%r заменено на %r",
+            normalized.get("api_steps"), DEFAULT_CONFIG["api_steps"],
+        )
+        normalized["api_steps"] = DEFAULT_CONFIG["api_steps"]
 
     for key, allowed in (
         ("output_format", set(AUDIO_PROFILE_FORMATS)),
@@ -18288,7 +19428,8 @@ def normalize_config(config):
             )
             normalized[key] = fallback
 
-    if not normalized["api_url"].strip():
+    normalized["api_url"] = normalized["api_url"].strip()
+    if not normalized["api_url"]:
         normalized["api_url"] = DEFAULT_CONFIG["api_url"]
     if not normalized["default_group_name"].strip():
         normalized["default_group_name"] = DEFAULT_CONFIG["default_group_name"]
@@ -18366,14 +19507,14 @@ class AudioEffects:
                 exported_input.flush()
             if hasattr(exported_input, "close"):
                 exported_input.close()
-            command = [get_ffmpeg_path(), "-y", "-i", in_path, "-af", filter_str, out_path]
+            command = [get_ffmpeg_path(), "-nostdin", "-y", "-i", in_path, "-af", filter_str, out_path]
 
             startupinfo = None
             if platform.system() == "Windows":
                 startupinfo = subprocess.STARTUPINFO()
                 startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
 
-            subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, startupinfo=startupinfo, check=True)
+            subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300, startupinfo=startupinfo, check=True)
             # Передаём открытый дескриптор явно: в быстром WAV-пути
             # ``AudioSegment.from_file(path, format="wav")`` в некоторых
             # версиях pydub возвращает до закрытия внутреннего файла.
@@ -19241,8 +20382,9 @@ class TTSProcessor:
             repl = str(rule.get("repl") if rule.get("repl") is not None else "")
             if not pattern: continue
 
-            # Приводим управляющие символы \1..\9 к ссылкам на группы \g<1>..\g<9>.
-            for i in range(1, 10):
+            # Приводим управляющие символы \x01..\x08 к ссылкам на группы \g<1>..\g<8>.
+            # Не трогаем chr(9) ('\t'), чтобы не ломать буквальные табуляции в заменах.
+            for i in range(1, 9):
                 repl = repl.replace(chr(i), f"\\g<{i}>")
 
             try:
@@ -19454,7 +20596,7 @@ class TTSProcessor:
             if not pattern:
                 continue
             repl = str(rule.get("repl") if rule.get("repl") is not None else "")
-            for index in range(1, 10):
+            for index in range(1, 9):
                 repl = repl.replace(chr(index), f"\\g<{index}>")
             try:
                 self.glossary_verbatim_regex.append(
@@ -20189,7 +21331,7 @@ class TTSProcessor:
 
             # Временный прямой результат использует тот же кодек, что и кэш.
             cmd = [
-                get_ffmpeg_path(), "-y", "-hide_banner", "-loglevel", "error",
+                get_ffmpeg_path(), "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
                 "-nostats", "-f", "concat", "-safe", "0",
                 "-i", str(list_path),
                 "-map", "0:a:0", "-vn", "-sn", "-dn", "-map_metadata", "-1",
@@ -20216,6 +21358,7 @@ class TTSProcessor:
             with tempfile.TemporaryFile() as stderr_file:
                 process = subprocess.Popen(
                     cmd,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=stderr_file,
                     startupinfo=startupinfo,
@@ -20378,7 +21521,7 @@ class TTSProcessor:
                 if (getattr(self, "cache_backend", None) == "sqlite"
                         and audio_codec == "vorbis"):
                     # Прежний файл может читать соседний сборщик. Конвертируем
-                    # копию и публикуем новую generation через durable intent.
+                    # копию и передаём временный файл публикации новой версии.
                     # Локальная ошибка здесь не запускает новый запрос синтеза.
                     prepared_hit = self.cache_audio_dir / f"prepared_{uuid.uuid4().hex}.ogg"
                     try:
@@ -20393,7 +21536,13 @@ class TTSProcessor:
                                     != cache_hit_info.get("file_name")):
                                 raise OSError("Запись кэша изменилась во время подготовки")
                             current["audio_codec"] = audio_codec
-                            cache_file = self.cache.publish_audio(text_hash, prepared_hit, current)
+                            cache_file = self.cache.publish_audio(
+                                text_hash, prepared_hit, current,
+                                take_ownership=True,
+                                journal=_config_bool(
+                                    self.cfg.get("cache_publication_journal", True), default=True
+                                ),
+                            )
                             expected_file_name = cache_file.name
                             self.cache_metadata_dirty = True
                     finally:
@@ -20422,6 +21571,7 @@ class TTSProcessor:
 
         payload = self.build_api_payload(normalized_text)
         steps = payload.get('steps')
+        api_token = payload.get("api_token")
 
         for attempt in range(1, int(self.cfg["max_retries"]) + 1):
             temp_ogg = None
@@ -20439,10 +21589,10 @@ class TTSProcessor:
             if request_callback is not None:
                 try:
                     request_callback(normalized_text)
-                except Exception:
-                    logging.exception(
+                except Exception as exc:
+                    logging.error(
                         "Не удалось обновить статус перед запросом API; "
-                        "запрос всё равно будет выполнен"
+                        "запрос всё равно будет выполнен: %s", _redact_api_token(exc, api_token),
                     )
                 if self.is_stopped:
                     return None, False
@@ -20457,8 +21607,14 @@ class TTSProcessor:
                     r.json()['results'][0]['audio'], validate=True
                 )
 
-                temp_ogg = self.cache_audio_dir / f"temp_{uuid.uuid4().hex}.ogg"
-                prepared_ogg = self.cache_audio_dir / f"prepared_{uuid.uuid4().hex}.ogg"
+                staging_dir = (
+                    self.cache_audio_dir
+                    if (use_cache or session_store is not None)
+                    else SESSION_TEMP_DIR
+                )
+                staging_dir.mkdir(parents=True, exist_ok=True)
+                temp_ogg = staging_dir / f"temp_{uuid.uuid4().hex}.ogg"
+                prepared_ogg = staging_dir / f"prepared_{uuid.uuid4().hex}.ogg"
                 with open(temp_ogg, "wb") as file:
                     file.write(audio_data)
 
@@ -20488,10 +21644,15 @@ class TTSProcessor:
                         )
                     with self.cache_lock:
                         if getattr(self, "cache_backend", None) == "sqlite":
-                            # Новый неизменяемый файл + fsynced intent. Старый
-                            # результат force_new остаётся доступным читателям.
+                            # Временный файл уже принадлежит этому процессору:
+                            # публикация переносит его без ещё одной копии OGG.
+                            # Прежний force_new остаётся доступным читателям.
                             result_file = self.cache.publish_audio(
-                                text_hash, prepared_ogg, new_metadata
+                                text_hash, prepared_ogg, new_metadata,
+                                take_ownership=True,
+                                journal=_config_bool(
+                                    self.cfg.get("cache_publication_journal", True), default=True
+                                ),
                             )
                         else:
                             os.replace(prepared_ogg, cache_file)
@@ -20542,9 +21703,7 @@ class TTSProcessor:
                             detail = json.dumps(detail, ensure_ascii=False)
                         # Сведения о проверке FastAPI могут содержать отклонённые данные.
                         # Никогда не допускаем появления API-токена в локальном журнале.
-                        api_token = str(self.cfg.get("api_token", ""))
-                        if api_token:
-                            detail = detail.replace(api_token, "[REDACTED]")
+                        detail = _redact_api_token(detail, api_token)
                         detail = " ".join(detail.split())[:1000]
                         if "unknown api token" in detail.lower():
                             msg = "КРИТИЧЕСКАЯ ОШИБКА: Неверный API Token!"
@@ -20562,10 +21721,10 @@ class TTSProcessor:
                     except (TypeError, ValueError, KeyError) as detail_error:
                         logging.debug(
                             "Не удалось разобрать detail HTTP 422: %s",
-                            detail_error,
+                            _redact_api_token(detail_error, api_token),
                         )
-                    normalized_preview = _log_text_preview(normalized_text)
-                    source_preview = _log_text_preview(original_text)
+                    normalized_preview = _log_text_preview(normalized_text, api_token=api_token)
+                    source_preview = _log_text_preview(original_text, api_token=api_token)
                     logging.warning(
                         "HTTP 422: сервер отклонил фрагмент без повторной "
                         "попытки; detail=%r; source=%r; normalized=%r",
@@ -20579,9 +21738,9 @@ class TTSProcessor:
                 logging.warning(
                     "HTTP ошибка (попытка %d): %s; source=%r; normalized=%r",
                     attempt,
-                    e,
-                    _log_text_preview(original_text),
-                    _log_text_preview(normalized_text),
+                    _redact_api_token(e, api_token),
+                    _log_text_preview(original_text, api_token=api_token),
+                    _log_text_preview(normalized_text, api_token=api_token),
                 )
                 if attempt < int(self.cfg["max_retries"]):
                     if not self._wait_for_retry():
@@ -20621,15 +21780,17 @@ class TTSProcessor:
                                     self.unsaved_cache_items += 1
                                     self.cache_metadata_dirty = True
                                 return recovered_path, True
-                        except Exception:
+                        except Exception as recovery_error:
                             self._persistence_failed = True
-                            logging.exception("Не удалось подтвердить локальную публикацию речи")
-                    logging.exception(
+                            logging.error("Не удалось подтвердить локальную публикацию речи: %s",
+                                          _redact_api_token(recovery_error, api_token))
+                    logging.error(
                         "Ошибка локальной подготовки ответа API; повторный "
-                        "сетевой запрос не выполняется; source=%r; "
+                        "сетевой запрос не выполняется: %s; source=%r; "
                         "normalized=%r",
-                        _log_text_preview(original_text),
-                        _log_text_preview(normalized_text),
+                        _redact_api_token(e, api_token),
+                        _log_text_preview(original_text, api_token=api_token),
+                        _log_text_preview(normalized_text, api_token=api_token),
                     )
                     return self._get_silence_file(
                         int(self.cfg["pause_sentence"])
@@ -20637,9 +21798,9 @@ class TTSProcessor:
                 logging.error(
                     "Ошибка сети/API (попытка %d): %s; source=%r; normalized=%r",
                     attempt,
-                    e,
-                    _log_text_preview(original_text),
-                    _log_text_preview(normalized_text),
+                    _redact_api_token(e, api_token),
+                    _log_text_preview(original_text, api_token=api_token),
+                    _log_text_preview(normalized_text, api_token=api_token),
                 )
                 if attempt < int(self.cfg["max_retries"]):
                     if not self._wait_for_retry():
@@ -20714,6 +21875,162 @@ class TTSProcessor:
                 " ".join(chunk_clean), " ".join(chunk_raw),
             )
 
+    def _build_synthesis_tasks(self, raw_text, cancelled=None):
+        """Готовит задачи речи и явных пауз без сети, аудио и записи файлов.
+
+        Синтез и предварительная оценка используют один разбор: подготовку,
+        глоссарий, нормализацию, фильтрацию и границы выбранного режима.
+        Отмена проверяется между абзацами, предложениями и частями ``full``.
+        """
+        def check_cancelled():
+            if cancelled is not None and cancelled():
+                raise InterruptedError("Подготовка текста отменена")
+
+        check_cancelled()
+        separator_token = "___SEPARATOR_TOKEN___"
+        raw_text = self._prepare_raw_text(raw_text, separator_token)
+
+        paragraphs = (p.strip() for p in raw_text.split('\n') if p.strip())
+
+        tasks = []
+        prev_ended_with_colon = False
+        current_full_text_clean, current_full_text_raw = [], []
+        current_full_text_length = 0
+
+        def merge_pause_with_preceding_separator(pause_ms):
+            """Не ставит вторую тишину на границе после разделителя."""
+            if not tasks or tasks[-1][0] != "__SILENCE__":
+                return pause_ms
+            separator_pause = int(tasks[-1][1])
+            tasks[-1] = (
+                "__SILENCE__",
+                max(separator_pause, int(pause_ms)),
+                0,
+            )
+            return 0
+
+        for para in paragraphs:
+            check_cancelled()
+            if para == separator_token:
+                if self.cfg["synthesis_mode"] == "full" and current_full_text_clean:
+                    tasks.append(("\n".join(current_full_text_clean), "\n".join(current_full_text_raw), 0))
+                    current_full_text_clean, current_full_text_raw = [], []
+                    current_full_text_length = 0
+                pause_separator = int(self.cfg["pause_separator"])
+                if pause_separator > 0:
+                    tasks.append(("__SILENCE__", pause_separator, 0))
+                prev_ended_with_colon = False
+                continue
+
+            pause_before = paragraph_boundary_pause(
+                self.cfg,
+                para,
+                previous_ended_with_colon=prev_ended_with_colon,
+            )
+
+            processed_sentences = []
+            for sentence in sentenize(para):
+                sent_raw = sentence.text
+                check_cancelled()
+                sent_clean = self.process_sentence_text(sent_raw)
+                # После нормализации самостоятельный фрагмент из одних
+                # неподдерживаемых символов для API эквивалентен пустоте.
+                # Смешанный текст не чистим: это сохраняет тело запроса и ключ кэша.
+                if not contains_synthesizable_text(sent_clean):
+                    logging.info(
+                        "Пропущен самостоятельный фрагмент без поддерживаемого "
+                        "текста; source=%r; normalized=%r",
+                        _log_text_preview(sent_raw),
+                        _log_text_preview(sent_clean),
+                    )
+                    continue
+                processed_sentences.append((sent_raw, sent_clean))
+
+            if not processed_sentences:
+                # Неподдерживаемый абзац не является продолжением предыдущего
+                # предложения. Иначе двоеточие из предыдущего абзаца могло бы
+                # ошибочно добавить pause_colon уже после пропущенного блока.
+                prev_ended_with_colon = False
+                continue
+
+            # Двоеточие относится только к последнему реально синтезируемому
+            # абзацу. Закрывающие кавычки и скобки после него не меняют смысл.
+            current_ended_with_colon = paragraph_ends_with_colon(para)
+
+            if self.cfg["synthesis_mode"] == "sentence":
+                for i, (s_raw, s_clean) in enumerate(processed_sentences):
+                    pb = (
+                        merge_pause_with_preceding_separator(pause_before)
+                        if i == 0 and tasks
+                        else (int(self.cfg["pause_sentence"]) if i > 0 else 0)
+                    )
+                    tasks.append((s_clean, s_raw, pb))
+            elif self.cfg["synthesis_mode"] == "paragraph":
+                para_raw = " ".join([p[0] for p in processed_sentences])
+                para_clean = " ".join([p[1] for p in processed_sentences])
+                pb = (
+                    merge_pause_with_preceding_separator(pause_before)
+                    if tasks
+                    else 0
+                )
+                tasks.append((para_clean, para_raw, pb))
+            elif self.cfg["synthesis_mode"] == "full":
+                # Внутри одного блока ``full`` паузы определяет сама модель по
+                # переводам строк. Но если перед новым блоком уже есть явная
+                # тишина разделителя, выбираем максимум с требованиями текущей
+                # границы вместо двух пауз подряд.
+                if not current_full_text_clean:
+                    merge_pause_with_preceding_separator(pause_before)
+                for part_index, (para_clean, para_raw) in enumerate(
+                    self._full_paragraph_chunks(processed_sentences)
+                ):
+                    check_cancelled()
+                    if current_full_text_clean and (
+                        part_index > 0
+                        or current_full_text_length + len(para_clean) > SAFE_LIMIT
+                    ):
+                        tasks.append(("\n".join(current_full_text_clean), "\n".join(current_full_text_raw), 0))
+                        if part_index == 0 and pause_before > 0:
+                            tasks.append(("__SILENCE__", pause_before, 0))
+                        current_full_text_clean, current_full_text_raw = [], []
+                        current_full_text_length = 0
+
+                    current_full_text_raw.append(para_raw)
+                    current_full_text_clean.append(para_clean)
+                    current_full_text_length += len(para_clean) + 1
+
+            prev_ended_with_colon = current_ended_with_colon
+
+        if self.cfg["synthesis_mode"] == "full" and current_full_text_clean:
+            tasks.append(("\n".join(current_full_text_clean), "\n".join(current_full_text_raw), 0))
+
+        check_cancelled()
+        return tasks
+
+    def estimate_duration_statistics(self, raw_text, cancelled=None):
+        """Считает произносимые символы и явные паузы одного TXT.
+
+        Краевые паузы принадлежат непустому результату, в том числе явной
+        тишине разделителей. Естественные паузы голоса входят в средний темп.
+        Возвращаемые числа можно хранить без исходного и подготовленного текста.
+        """
+        tasks = self._build_synthesis_tasks(raw_text, cancelled=cancelled)
+        pause_ms = sum(
+            max(0, int(pause_before))
+            + (max(0, int(raw_or_duration)) if clean == "__SILENCE__" else 0)
+            for clean, raw_or_duration, pause_before in tasks
+        )
+        if tasks:
+            pause_ms += max(0, int(self.cfg["pause_file_start"]))
+            pause_ms += max(0, int(self.cfg["pause_file_end"]))
+        return {
+            "characters": source_text_character_count(raw_text),
+            "speech_characters": sum(len(clean) for clean, _raw, _pause in tasks
+                                     if clean != "__SILENCE__"),
+            "pause_seconds": pause_ms / 1000.0,
+            "task_count": len(tasks),
+        }
+
     def process_raw_text(
         self,
         raw_text,
@@ -20771,124 +22088,12 @@ class TTSProcessor:
 
         if self.is_stopped:
             return cancelled_result()
-        separator_token = "___SEPARATOR_TOKEN___"
-        raw_text = self._prepare_raw_text(raw_text, separator_token)
-
-        paragraphs = [p.strip() for p in raw_text.split('\n') if p.strip()]
-
-        tasks = []
-        prev_ended_with_colon = False
-        current_full_text_clean, current_full_text_raw = [], []
-        current_full_text_length = 0
-
-        def merge_pause_with_preceding_separator(pause_ms):
-            """Не ставит вторую тишину на границе после разделителя."""
-            if not tasks or tasks[-1][0] != "__SILENCE__":
-                return pause_ms
-            separator_pause = int(tasks[-1][1])
-            tasks[-1] = (
-                "__SILENCE__",
-                max(separator_pause, int(pause_ms)),
-                0,
+        try:
+            tasks = self._build_synthesis_tasks(
+                raw_text, cancelled=lambda: self.is_stopped,
             )
-            return 0
-
-        for para in paragraphs:
-            if self.is_stopped:
-                return cancelled_result()
-            if para == separator_token:
-                if self.cfg["synthesis_mode"] == "full" and current_full_text_clean:
-                    tasks.append(("\n".join(current_full_text_clean), "\n".join(current_full_text_raw), 0))
-                    current_full_text_clean, current_full_text_raw = [], []
-                    current_full_text_length = 0
-                tasks.append(("__SILENCE__", int(self.cfg["pause_separator"]), 0))
-                prev_ended_with_colon = False
-                continue
-
-            pause_before = paragraph_boundary_pause(
-                self.cfg,
-                para,
-                previous_ended_with_colon=prev_ended_with_colon,
-            )
-
-            sentences = [s.text for s in sentenize(para)]
-
-            processed_sentences = []
-            for sent_raw in sentences:
-                if self.is_stopped:
-                    return cancelled_result()
-                sent_clean = self.process_sentence_text(sent_raw)
-                # После нормализации самостоятельный фрагмент из одних
-                # неподдерживаемых символов для API эквивалентен пустоте.
-                # Смешанный текст не чистим: это сохраняет тело запроса и ключ кэша.
-                if not contains_synthesizable_text(sent_clean):
-                    logging.info(
-                        "Пропущен самостоятельный фрагмент без поддерживаемого "
-                        "текста; source=%r; normalized=%r",
-                        _log_text_preview(sent_raw),
-                        _log_text_preview(sent_clean),
-                    )
-                    continue
-                processed_sentences.append((sent_raw, sent_clean))
-
-            if not processed_sentences:
-                # Неподдерживаемый абзац не является продолжением предыдущего
-                # предложения. Иначе двоеточие из предыдущего абзаца могло бы
-                # ошибочно добавить pause_colon уже после пропущенного блока.
-                prev_ended_with_colon = False
-                continue
-
-            # Двоеточие относится только к последнему реально синтезируемому
-            # абзацу. Закрывающие кавычки и скобки после него не меняют смысл.
-            current_ended_with_colon = paragraph_ends_with_colon(para)
-
-            if self.cfg["synthesis_mode"] == "sentence":
-                for i, (s_raw, s_clean) in enumerate(processed_sentences):
-                    pb = (
-                        merge_pause_with_preceding_separator(pause_before)
-                        if i == 0 and tasks
-                        else (int(self.cfg["pause_sentence"]) if i > 0 else 0)
-                    )
-                    tasks.append((s_clean, s_raw, pb))
-            elif self.cfg["synthesis_mode"] == "paragraph":
-                para_raw = " ".join([p[0] for p in processed_sentences])
-                para_clean = " ".join([p[1] for p in processed_sentences])
-                pb = (
-                    merge_pause_with_preceding_separator(pause_before)
-                    if tasks
-                    else 0
-                )
-                tasks.append((para_clean, para_raw, pb))
-            elif self.cfg["synthesis_mode"] == "full":
-                # Внутри одного блока ``full`` паузы определяет сама модель по
-                # переводам строк. Но если перед новым блоком уже есть явная
-                # тишина разделителя, выбираем максимум с требованиями текущей
-                # границы вместо двух пауз подряд.
-                if not current_full_text_clean:
-                    merge_pause_with_preceding_separator(pause_before)
-                for part_index, (para_clean, para_raw) in enumerate(
-                    self._full_paragraph_chunks(processed_sentences)
-                ):
-                    if self.is_stopped:
-                        return cancelled_result()
-                    if current_full_text_clean and (
-                        part_index > 0
-                        or current_full_text_length + len(para_clean) > SAFE_LIMIT
-                    ):
-                        tasks.append(("\n".join(current_full_text_clean), "\n".join(current_full_text_raw), 0))
-                        if part_index == 0:
-                            tasks.append(("__SILENCE__", pause_before, 0))
-                        current_full_text_clean, current_full_text_raw = [], []
-                        current_full_text_length = 0
-
-                    current_full_text_raw.append(para_raw)
-                    current_full_text_clean.append(para_clean)
-                    current_full_text_length += len(para_clean) + 1
-
-            prev_ended_with_colon = current_ended_with_colon
-
-        if self.cfg["synthesis_mode"] == "full" and current_full_text_clean:
-            tasks.append(("\n".join(current_full_text_clean), "\n".join(current_full_text_raw), 0))
+        except InterruptedError:
+            return cancelled_result()
 
         audio_files = []
         if not tasks:
@@ -21063,6 +22268,7 @@ class TTSProcessor:
             res = None
             temp_out = None
             xiph_metadata_path = None
+            cover_snapshot = None
             try:
                 (
                     audio_files_verified,
@@ -21071,13 +22277,13 @@ class TTSProcessor:
                 list_path = _create_ffmpeg_concat_manifest(audio_files_verified)
 
                 cmd = [
-                    get_ffmpeg_path(), "-y", "-f", "concat", "-safe", "0",
+                    get_ffmpeg_path(), "-nostdin", "-y", "-f", "concat", "-safe", "0",
                     "-i", str(list_path),
                 ]
 
                 out_filepath.parent.mkdir(parents=True, exist_ok=True)
                 temp_out = out_filepath.with_name(
-                    f".{out_filepath.stem}.{uuid.uuid4().hex}.tmp{out_filepath.suffix}"
+                    f".audio_{uuid.uuid4().hex}.tmp{out_filepath.suffix}"
                 )
 
                 fmt = self.cfg["output_format"].lower()
@@ -21092,13 +22298,15 @@ class TTSProcessor:
                     self.cfg.get("apply_output_tags", True), default=True
                 )
                 cover_path = self.cfg.get("tag_cover", "") if apply_tags else ""
-                if cover_path and os.path.exists(cover_path):
+                if fmt in {"mp3", "m4a", "ogg", "opus"}:
+                    cover_snapshot = _snapshot_export_cover(cover_path)
+                if cover_snapshot is not None:
                     if fmt in {"mp3", "m4a"}:
-                        cmd.extend(["-i", cover_path])
+                        cmd.extend(["-i", str(cover_snapshot)])
                         has_cover = True
                     elif fmt in {"ogg", "opus"}:
                         xiph_metadata_path = _create_xiph_cover_metadata_file(
-                            cover_path, out_filepath.name
+                            str(cover_snapshot), out_filepath.name
                         )
                         if xiph_metadata_path:
                             cmd.extend([
@@ -21130,7 +22338,7 @@ class TTSProcessor:
                     and not cover_path
                 )
                 if fast_copy:
-                    cmd = [get_ffmpeg_path(), "-y", "-i", str(audio_files_verified[0])]
+                    cmd = [get_ffmpeg_path(), "-nostdin", "-y", "-i", str(audio_files_verified[0])]
 
                 # Демультиплексор concat и файл обложки могут нести собственные теги.
                 # Не переносим их неявно: ниже записываются только выбранные
@@ -21143,13 +22351,17 @@ class TTSProcessor:
                 # Временные метки concat включают задержки отдельных Opus.
                 # При кодировании строим непрерывную шкалу по числу PCM-сэмплов.
                 filters = [] if fast_copy else ["asetpts=N/SR/TB"]
-                if pt != 1.0:
-                    filters.append(f"asetrate={int(48000 * pt)}")
-                    filters.extend(AudioEffects._atempo_filters(1 / pt))
-                if sp != 1.0:
-                    filters.extend(AudioEffects._atempo_filters(sp))
-                if ec:
-                    filters.append(f"aecho=0.8:0.8:{int(ed)}:{float(ey)}")
+                if not fast_copy:
+                    filters.extend(
+                        _ffmpeg_audio_effect_filters(
+                            speed=sp,
+                            pitch=pt,
+                            echo=ec,
+                            echo_delay=ed,
+                            echo_decay=ey,
+                            sample_rate=CACHE_AUDIO_SAMPLE_RATE,
+                        )
+                    )
 
                 if filters:
                     cmd.extend(["-af", ",".join(filters)])
@@ -21205,7 +22417,7 @@ class TTSProcessor:
                     if has_cover:
                         cmd.extend([
                             "-map", "0:a:0", "-map", "1:v:0",
-                            "-c:v", _m4b_cover_codec(cover_path),
+                            "-c:v", _m4b_cover_codec(cover_snapshot),
                             "-disposition:v:0", "attached_pic",
                             "-metadata:s:v", "title=Album cover",
                             "-metadata:s:v", "comment=Cover (front)",
@@ -21371,6 +22583,8 @@ class TTSProcessor:
                     self._cleanup_synthesis_temp_files(list_path)
                 if xiph_metadata_path is not None:
                     self._cleanup_synthesis_temp_files(xiph_metadata_path)
+                if cover_snapshot is not None:
+                    self._cleanup_synthesis_temp_files(cover_snapshot)
 
             # При остановке удаляем незавершённый временный файл.
             if self.is_stopped:
@@ -21539,7 +22753,10 @@ class TTSProcessor:
             with open(filepath, 'r', encoding='utf-8-sig') as f: raw_text = f.read()
         except Exception as e:
             logging.error(f"Не удалось прочитать файл {filepath.name}: {e}")
-            if completion_callback: completion_callback(filepath.name, "error", None)
+            if completion_callback:
+                completion_callback(filepath.name, "error")
+            if return_audio_files:
+                return {"status": "error", "audio_files": [], "error": str(e)}
             return
 
         if dry_run:
@@ -21740,10 +22957,15 @@ def _render_book_import_filename(
             "author": str(author or "Автор"),
         },
     )
-    stem = Path(rendered).stem if rendered.lower().endswith(".txt") else rendered
+    stem = rendered[:-4] if rendered.lower().endswith(".txt") else rendered
     filename = sanitize_filename_component(
         stem,
         fallback=f"Глава {current_num}",
+        max_length=180,
+    )
+    filename = sanitize_filename_component(
+        filename.encode("utf-8")[:236].decode("utf-8", errors="ignore"),
+        fallback="Глава",
         max_length=180,
     )
     return filename + ".txt"
@@ -21822,11 +23044,11 @@ TEMPLATE_HELPER_CONTEXTS = {
             ("author", "Автор", "В экспорте — исполнитель файла/группы; в синтезе — локальный исполнитель группы, у отдельных TXT пусто"),
             ("profile", "Профиль", "Значение профиля, сохранённое в цели; для текущих параметров пусто"),
         ),
-        "start_fields": frozenset({"index", "chapter", "part", "volume", "num", "group_index", "file_index"}),
+        "start_fields": frozenset({"index", "chapter", "part", "volume", "num", "group_index", "file_index", "range"}),
         "width_fields": frozenset(
             {
                 "index", "chapter", "chapter_count", "part", "volume", "parts",
-                "first_index", "last_index", "num", "group_index", "file_index",
+                "first_index", "last_index", "num", "group_index", "file_index", "range",
             }
         ),
         "empty_allowed": True,
@@ -21866,12 +23088,12 @@ TEMPLATE_HELPER_CONTEXTS = {
             ("ext", "Расширение", "Значение m4b"),
             ("profile", "Профиль", "Значение профиля, сохранённое в цели; для текущих параметров пусто"),
         ),
-        "start_fields": frozenset({"volume", "part", "num", "index", "group_index", "file_index"}),
+        "start_fields": frozenset({"volume", "part", "num", "index", "group_index", "file_index", "range"}),
         "width_fields": frozenset(
             {
                 "volume", "part", "num", "index", "parts", "chapter",
                 "chapter_count", "first_index", "last_index", "first", "last",
-                "group_index", "file_index",
+                "group_index", "file_index", "range",
             }
         ),
         "empty_allowed": True,
@@ -21884,13 +23106,13 @@ TEMPLATE_HELPER_CONTEXTS = {
     "m4b_album": {
         "fields": (),
         "start_fields": frozenset(
-            {"volume", "part", "num", "index", "group_index", "file_index"}
+            {"volume", "part", "num", "index", "group_index", "file_index", "range"}
         ),
         "width_fields": frozenset(
             {
                 "volume", "part", "num", "index", "parts", "chapter",
                 "chapter_count", "first_index", "last_index", "first", "last",
-                "group_index", "file_index",
+                "group_index", "file_index", "range",
             }
         ),
         "empty_allowed": True,
@@ -22007,13 +23229,13 @@ TEMPLATE_HELPER_CONTEXTS["m4b_tree_split"] = {
         ("first_name", "Первая глава", "Title первого файла новой группы"),
         ("last_name", "Последняя глава", "Title последнего файла новой группы"),
     ),
-    "start_fields": frozenset({"part", "num", "index"}),
-    "width_fields": frozenset({"part", "parts", "num", "index", "first_index", "last_index"}),
+    "start_fields": frozenset({"part", "num", "index", "range"}),
+    "width_fields": frozenset({"part", "parts", "num", "index", "first_index", "last_index", "range"}),
     "empty_allowed": False,
     "presets": (
         ("Группа и часть", "{group}-{part}"),
         ("Адаптивные номера", "{group}-{part:00d}"),
-        ("Название части", "{group}. Часть{part}"),
+        ("Название части", "{group}. Часть {part}"),
     ),
 }
 
@@ -22079,6 +23301,7 @@ def build_template_helper_token(
     start=None,
     width=None,
     adaptive=False,
+    explicit_unpadded=False,
     time_format=None,
 ):
     """Строит один безопасный токен для вставки в строку шаблона."""
@@ -22096,6 +23319,25 @@ def build_template_helper_token(
     if context_kind in {"timecode_line", "timecode_filename"} and (adaptive or mode in {"adaptive", "auto"}):
         raise TemplateError("в таймкодах доступна фиксированная разрядность номера от 1 до 9")
 
+    if explicit_unpadded:
+        if field_name not in spec["width_fields"]:
+            raise TemplateError(f"поле {{{field_name}}} не поддерживает числовой формат")
+        if adaptive or width is not None or mode in {"adaptive", "auto", "width"}:
+            raise TemplateError("формат без ведущих нулей несовместим с разрядностью")
+        if start is None and mode == "start":
+            start = value
+        if start is not None:
+            if field_name not in spec["start_fields"]:
+                raise TemplateError(f"поле {{{field_name}}} не поддерживает начальный номер")
+            try:
+                start = int(start)
+            except (TypeError, ValueError, OverflowError):
+                raise TemplateError("начальный номер должен быть целым числом") from None
+            if start < 0:
+                raise TemplateError("начальный номер не может быть отрицательным")
+            return "{" + field_name + f":{start}:d" + "}"
+        return "{" + field_name + ":d}"
+
     # Независимые параметры позволяют сочетать старт с
     # разрядностью. Старые mode/value оставлены для совместимости вызовов.
     if adaptive:
@@ -22108,6 +23350,10 @@ def build_template_helper_token(
                 "адаптивную и фиксированную разрядность нельзя выбрать одновременно"
             )
         if start is not None:
+            if field_name not in spec["start_fields"]:
+                raise TemplateError(
+                    f"поле {{{field_name}}} не поддерживает начальный номер"
+                )
             try:
                 start = int(start)
             except (TypeError, ValueError, OverflowError):
@@ -22249,8 +23495,9 @@ def _template_helper_timecode_records(preview_data, template):
 def _template_helper_timecode_rows(preview_data, template, *, limit=None):
     """Показывает реальные главы с предварительной шкалой, без записи файлов.
 
-    Для TXT используется та же оценка по символам, что и в плане M4B. В экспорте
-    берутся известные длительности источников. Эти координаты не передаются
+    Для TXT помощник таймкодов использует простую оценку по исходным символам.
+    План групп M4B отдельно считает подготовленные символы и явные паузы. В
+    экспорте берутся известные длительности источников. Эти координаты не передаются
     экспортёрам: итоговый TXT строится только по измеренному аудио.
     Контексты M4B группируются один раз на расчёт; при дублях используется
     первый контекст подходящей цели и тома в исходном порядке.
@@ -22640,6 +23887,17 @@ def render_template_helper_preview(
                 "profile": "",
             }
             context.update(dict(supplied))
+            if "range" in supplied:
+                for field_name in ("first_index", "last_index"):
+                    if field_name not in supplied:
+                        context.pop(field_name, None)
+                try:
+                    first, last, _is_range = _template_range_bounds(supplied["range"], supplied)
+                except TemplateError:
+                    pass
+                else:
+                    context.setdefault("first_index", first)
+                    context.setdefault("last_index", last)
             ext = str(context.get("ext") or context.get("format") or "mp3").strip().lstrip(".") or "mp3"
             if value.strip():
                 rendered = renderer(
@@ -22711,6 +23969,17 @@ def render_template_helper_preview(
                 "author": "Автор Книги",
             }
             context.update(dict(supplied))
+            if "range" in supplied:
+                for field_name in ("first_index", "last_index"):
+                    if field_name not in supplied:
+                        context.pop(field_name, None)
+                try:
+                    first, last, _is_range = _template_range_bounds(supplied["range"], supplied)
+                except TemplateError:
+                    pass
+                else:
+                    context.setdefault("first_index", first)
+                    context.setdefault("last_index", last)
             context.setdefault("part", part)
             if context_kind == "source_group":
                 # При подготовке новых имён алиасы описывают книгу до
@@ -22724,8 +23993,9 @@ def render_template_helper_preview(
             context.setdefault("group_index", part)
             context.setdefault("file_index", 1)
             context.setdefault("parts", total_parts)
-            context.setdefault("first_index", first_index)
-            context.setdefault("last_index", last_index)
+            if "range" not in supplied:
+                context.setdefault("first_index", first_index)
+                context.setdefault("last_index", last_index)
             context.setdefault("range", f"{first_index:03d}-{last_index:03d}")
             context.setdefault("format", "m4b")
             context.setdefault("ext", "m4b")
@@ -22739,6 +24009,9 @@ def render_template_helper_preview(
                 else:
                     rendered = render_m4b_album_template(value, context, fallback="Моя книга")
                     results.append(rendered or "(тег альбома из настроек)")
+                continue
+            if context_kind == "source_group" and supplied.get("_planned_group_name"):
+                results.append(str(supplied["_planned_group_name"]))
                 continue
             effective = value.strip() or SOURCE_M4B_NO_RANGE_TEMPLATE
             rendered = render_m4b_part_template(effective, context, allowed)
@@ -22940,6 +24213,26 @@ def template_helper_full_preview_rows(
             detail = "Результат: " + str(path)
             if group:
                 detail += "\nГруппа / том: " + group
+            estimated_duration = record.get(
+                "estimated_duration", context.get("estimated_duration")
+            )
+            try:
+                estimated_duration = float(estimated_duration)
+            except (TypeError, ValueError, OverflowError):
+                estimated_duration = 0.0
+            if math.isfinite(estimated_duration) and estimated_duration > 0:
+                detail += (
+                    "\nОценочная длительность: "
+                    f"{estimated_duration / 60.0:.1f} мин (до синтеза)"
+                )
+            estimated_chapters = record.get(
+                "estimated_chapters", context.get("estimated_chapters")
+            )
+            if estimated_chapters is not None:
+                try:
+                    detail += f"\nTXT в части: {int(estimated_chapters)}"
+                except (TypeError, ValueError, OverflowError):
+                    pass
             if members:
                 detail += "\n\nИсходники:\n" + "\n".join(str(member) for member in members)
             add(source, path.name, group, str(path), detail)
@@ -22985,7 +24278,34 @@ def template_helper_full_preview_rows(
                     name = _template_helper_source_album_value(config, context, template)
                 add(previous, name, group)
             else:
-                add(group, name, group)
+                detail = f"Группа: {group}"
+                group_label = group
+                chapters = context.get("estimated_chapters")
+                if chapters is not None:
+                    detail += f"\nTXT в части: {int(chapters)}"
+                duration = context.get("estimated_duration")
+                try:
+                    duration = float(duration)
+                except (TypeError, ValueError, OverflowError):
+                    duration = 0.0
+                if math.isfinite(duration) and duration > 0:
+                    group_label += f" · ≈ {duration / 60.0:.1f} мин"
+                    detail += (
+                        "\nОценочная длительность: "
+                        f"{duration / 60.0:.1f} мин (до синтеза)"
+                    )
+                members = tuple(context.get("_source_paths", ()))
+                if members:
+                    detail += "\n\nИсходники:\n" + "\n".join(
+                        str(member) for member in members
+                    )
+                add(group, name, group_label, detail=detail)
+                rows[-1]["chapters"] = str(chapters if chapters is not None else len(members))
+                rows[-1]["duration"] = (
+                    f"≈ {duration / 60.0:.1f} мин"
+                    if context.get("estimated_duration") is not None
+                    and math.isfinite(duration) and duration >= 0 else "—"
+                )
         return tuple(rows)
     raise TemplateError("Полный предпросмотр недоступен для этого поля.")
 
@@ -23336,14 +24656,16 @@ class BookExtractor:
             tag.clear()
             tag.append('\n___BLOCK___\n')
 
-        # 2. Маркер в конце блока сохраняет тот же порядок текста. Добавление
-        # внутрь тега не ищет его позицию среди тысяч соседних абзацев.
+        # 2. Границы добавляем внутри блока, не разыскивая его позицию среди
+        # тысяч соседних абзацев. Начало отделяет текст перед вложенным блоком.
         for tag in soup.find_all(block_tags):
             if tag.name not in {'br', 'hr'}:
+                tag.insert(0, '\n___BLOCK___\n')
                 tag.append('\n___BLOCK___\n')
 
-        # 3. Извлекаем весь текст, заменяя все внутренние переносы на пробелы
-        raw_text = soup.get_text(separator=' ')
+        # 3. Встроенное оформление может делить слово; пробелы берём из
+        # исходного текста, а не добавляем между каждым текстовым узлом.
+        raw_text = soup.get_text(separator='')
 
         # 4. Разбиваем текст по нашим маркерам и очищаем от лишних пробелов
         blocks = []
@@ -23405,7 +24727,14 @@ class BookExtractor:
             logging.debug("Не удалось прочитать автора EPUB: %s", exc)
 
         # Блочные теги для EPUB
-        epub_blocks = ['p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'blockquote']
+        epub_blocks = [
+            'address', 'article', 'aside', 'blockquote', 'caption', 'center',
+            'dd', 'details', 'dialog', 'dir', 'div', 'dl', 'dt', 'fieldset',
+            'figcaption', 'figure', 'footer', 'form', 'h1', 'h2', 'h3', 'h4',
+            'h5', 'h6', 'header', 'hgroup', 'legend', 'li', 'main', 'menu',
+            'nav', 'ol', 'p', 'pre', 'search', 'section', 'summary', 'table',
+            'tbody', 'td', 'tfoot', 'th', 'thead', 'tr', 'ul',
+        ]
 
         def parse_toc(toc_list):
             items = []
@@ -23494,9 +24823,15 @@ class BookExtractor:
                     or isinstance(item, epub.EpubNav)
                     or BookExtractor._is_epub_cover_document(item)):
                 continue
-            html_content = item.get_content().decode('utf-8', errors='ignore')
+            # EpubHtml.get_content() пересобирает HTML и теряет body.text.
+            # Разбираем исходный документ вместе с объявленной кодировкой.
+            html_content = getattr(item, "content", None)
+            if html_content is None:
+                html_content = item.get_content()
             soup = BeautifulSoup(html_content, 'html.parser')
-            text = BookExtractor._clean_html_text(soup, epub_blocks)
+            for ignored in soup.find_all(("head", "style", "script", "noscript", "template")):
+                ignored.decompose()
+            text = BookExtractor._clean_html_text(soup.body or soup, epub_blocks)
             if text:
                 chapters.append((title, text))
 
@@ -23507,7 +24842,25 @@ class BookExtractor:
         # Передаём анализатору байты: XML-декларация FB2 сама задаёт кодировку.
         # Принудительный UTF-8 нарушает чтение корректных старых книг в windows-1251.
         with open(filepath, 'rb') as f:
-            soup = BeautifulSoup(f, 'xml')
+            raw_fb2 = f.read()
+        # Отключаем подстановку XML-сущностей и сетевые DTD (защита от XXE/расширения).
+        from lxml import etree as _lxml_etree
+        _fb2_parser = _lxml_etree.XMLParser(
+            resolve_entities=False,
+            no_network=True,
+            load_dtd=False,
+            recover=True,
+        )
+        _fb2_root = _lxml_etree.fromstring(raw_fb2, parser=_fb2_parser)
+        # При достижении лимита libxml recover возвращает лишь начало книги.
+        if any(error.type == _lxml_etree.ErrorTypes.ERR_RESOURCE_LIMIT
+               for error in _fb2_parser.error_log):
+            raise ValueError("FB2 превышает безопасные ограничения XML-парсера")
+        if _fb2_root is None:
+            raise ValueError("В FB2 нет корневого XML-элемента")
+        # Второму разбору передаём только очищенное дерево без DTD. Ошибку
+        # защищённого парсера нельзя обходить повторным разбором исходных байтов.
+        soup = BeautifulSoup(_lxml_etree.tostring(_fb2_root, encoding="utf-8"), 'xml')
 
         chapters = []
         author = ""
@@ -23528,18 +24881,35 @@ class BookExtractor:
 
         body = soup.find('body')
         if not body:
+            for ignored in soup.find_all(("binary", "description")):
+                ignored.decompose()
             return [("Книга", BookExtractor._clean_html_text(soup, fb2_blocks))], author
 
-        sections = body.find_all('section', recursive=False)
-        if not sections: sections = body.find_all('section')
-        if not sections:
+        if not body.find('section', recursive=False):
             return [("Книга", BookExtractor._clean_html_text(body, fb2_blocks))], author
 
-        for sec in sections:
-            title_tag = sec.find('title')
-            title = title_tag.get_text(strip=True) if title_tag else "Глава"
-            text = BookExtractor._clean_html_text(sec, fb2_blocks)
-            if text: chapters.append((title, text))
+        def append_chapter(node, fallback_title):
+            title_tag = node.find('title')
+            title = fallback_title
+            if title_tag is not None:
+                title = " ".join(BookExtractor._clean_html_text(
+                    copy.deepcopy(title_tag), fb2_blocks,
+                ).split()) or fallback_title
+            text = BookExtractor._clean_html_text(node, fb2_blocks)
+            if text:
+                chapters.append((title, text))
+
+        # Заголовок и эпиграф тела могут стоять перед разделами. Собираем
+        # соседние узлы отдельно, сохраняя порядок и не перечитывая разделы.
+        loose_text = BeautifulSoup('', 'xml')
+        for node in list(body.children):
+            if getattr(node, 'name', None) != 'section':
+                loose_text.append(node)
+                continue
+            append_chapter(loose_text, "Вступление" if not chapters else "Текст")
+            loose_text.clear()
+            append_chapter(node, "Глава")
+        append_chapter(loose_text, "Вступление" if not chapters else "Текст")
 
         return chapters, author
 
@@ -23578,8 +24948,12 @@ class BookExtractor:
 
     @staticmethod
     def split_txt_by_regex(filepath, pattern):
-        with open(filepath, 'r', encoding='utf-8-sig') as f:
-            text = f.read()
+        try:
+            with open(filepath, 'r', encoding='utf-8-sig') as f:
+                text = f.read()
+        except UnicodeDecodeError:
+            with open(filepath, 'r', encoding='cp1251') as f:
+                text = f.read()
 
         if not pattern:
             return [("Текст", text)]
@@ -23885,7 +25259,16 @@ class BookExtractor:
             duplicate_index = next_duplicate_indexes.get(base_filename, 2)
             while _book_import_name_identity(filename) in occupied_names:
                 suffix = f" ({duplicate_index})"
-                trimmed = base_filename[: max(1, 180 - len(suffix))].rstrip(". ")
+                trimmed = sanitize_filename_component(
+                    base_filename[: max(1, 180 - len(suffix))],
+                    fallback="Глава",
+                    max_length=max(1, 180 - len(suffix)),
+                )
+                trimmed = sanitize_filename_component(
+                    trimmed.encode("utf-8")[: max(1, 236 - len(suffix))].decode("utf-8", errors="ignore"),
+                    fallback="Глава",
+                    max_length=max(1, 180 - len(suffix)),
+                )
                 filename = f"{trimmed}{suffix}.txt"
                 duplicate_index += 1
             next_duplicate_indexes[base_filename] = duplicate_index
@@ -23910,7 +25293,6 @@ class BookExtractor:
         occupied_names = (
             _book_import_name_identity(path.name)
             for path in out_dir.iterdir()
-            if path.is_file()
         )
         planned_files = BookExtractor._plan_chapter_filenames(
             chapters, orig_filename, template, author,
@@ -24042,6 +25424,7 @@ class TTSApp:
         self._shared_cache = None
         self._shared_processing_statuses = None
         self._shared_cache_lock = threading.RLock()
+        self._closing_processors_lock = threading.RLock()
         self._shared_synthesis_inflight = {}
         self._session_audio_store = None
         self._session_audio_scopes = {}
@@ -24079,6 +25462,8 @@ class TTSApp:
         # диске. Фактические длительности появятся лишь после синтеза.
         self._source_plan_groups = {}
         self._source_plan_estimates = {}
+        self._source_output_durations = {}
+        self._source_duration_config_signature = None
         self._source_plan_template = normalize_source_m4b_template(
             self.config.get("synthesis_m4b_template")
         )
@@ -24248,6 +25633,7 @@ class TTSApp:
         try:
             if widget.winfo_toplevel() is not self.root:
                 return
+            focus_at_click = self.root.focus_get()
         except (AttributeError, tk.TclError):
             return
 
@@ -24257,21 +25643,32 @@ class TTSApp:
             try:
                 if not self.root.winfo_exists() or self.root.state() == "iconic":
                     return
-                # К моменту цикла простоя штатные привязки Entry/Button/Treeview уже
-                # выбрали правильный дочерний виджет. Повторный focus_set на
-                # нём активирует локальный Tk-контекст, но не заменяет выбор
-                # пользователя. Для клика по пустому Frame сохраняется старое
-                # поле; если фокуса действительно нет, используем сам виджет.
                 target = self.root.focus_get()
-                try:
-                    if target is not None and target.winfo_toplevel() is not self.root:
-                        target = None
-                except (AttributeError, tk.TclError):
-                    target = None
-                if target is None:
+                grab = self.root.grab_current()
+                if any(
+                    item is not None and item.winfo_toplevel() is not self.root
+                    for item in (target, grab)
+                ):
+                    return
+                # После закрытия уведомления Aqua может оставить старый
+                # Tk-фокус. Явный клик по доступному полю выбирает это поле,
+                # а более поздний переход в другое поле сохраняется.
+                later_input = (
+                    target is not None and target is not focus_at_click
+                    and target is not self.root and target.winfo_viewable()
+                )
+                clicked_input = (
+                    isinstance(widget, (tk.Entry, ttk.Entry, tk.Text, tk.Spinbox))
+                    and widget.winfo_exists() and widget.winfo_viewable()
+                    and str(widget.cget("state")) != tk.DISABLED
+                    and (not isinstance(widget, ttk.Widget) or not widget.instate(["disabled"]))
+                )
+                if clicked_input and not later_input:
+                    target = widget
+                elif target is None or not target.winfo_viewable():
                     target = widget
                 try:
-                    if not target.winfo_exists():
+                    if not target.winfo_exists() or not target.winfo_viewable():
                         target = self.root
                 except (AttributeError, tk.TclError):
                     target = self.root
@@ -24285,7 +25682,7 @@ class TTSApp:
                     and not getattr(self, "_mac_window_active", False)
                 ):
                     self._schedule_mac_restore_refresh()
-            except tk.TclError:
+            except (AttributeError, tk.TclError):
                 pass
 
         try:
@@ -24298,10 +25695,9 @@ class TTSApp:
 
         На macOS ``messagebox`` без ``parent`` создаёт системный диалог, который
         не всегда возвращает фокус клавиатуры главному NSWindow после закрытия.
-        Явный владелец делает диалог модальным для окна, а отложенный ``focus_set``
-        восстанавливает именно тот Tk-виджет, в котором пользователь работал.
-        ``focus_force`` не используется: он мог бы перехватить фокус,
-        если пользователь переключился в другое приложение.
+        Явный владелец делает диалог модальным для окна. Отложенное восстановление
+        возвращает ввод видимому полю и сохраняет более поздний выбор пользователя.
+        ``focus_force`` не используется, чтобы не перехватывать фокус другого приложения.
         """
         # После подтверждения закрытия финальные сообщения фоновых задач
         # не должны перекрывать окно ожидания и требовать второго подтверждения.
@@ -24329,24 +25725,34 @@ class TTSApp:
             return
 
         def restore_focus():
-            if getattr(self, "_is_closing", False):
-                return
-            try:
-                if not self.root.winfo_exists():
-                    return
-                target = previous_focus
-                if target is None or not target.winfo_exists():
-                    target = self.root
-                target.focus_set()
-            except (AttributeError, tk.TclError):
-                try:
-                    self.root.focus_set()
-                except tk.TclError:
-                    pass
+            self._restore_focus_after_dialog(self.root, previous_focus)
 
         try:
             self.root.after_idle(restore_focus)
         except tk.TclError:
+            pass
+
+    def _restore_focus_after_dialog(self, parent, previous_focus=None):
+        """Возвращает ввод видимому полю, сохраняя более поздний выбор пользователя."""
+        if getattr(self, "_is_closing", False):
+            return
+        try:
+            if not parent.winfo_exists():
+                return
+            current = parent.focus_get()
+            grab = parent.grab_current()
+            if grab is not None and grab.winfo_toplevel() is not parent:
+                return
+            if current is not None and current is not parent and current is not previous_focus:
+                if current.winfo_toplevel() is not parent or current.winfo_viewable():
+                    return
+            target = previous_focus
+            # Скрытая страница Notebook существует, но не может принимать
+            # ввод. Возврат фокуса на неё мешает редактировать видимые поля.
+            if target is None or not target.winfo_exists() or not target.winfo_viewable():
+                target = parent
+            target.focus_set()
+        except (AttributeError, tk.TclError):
             pass
 
     def _show_info(self, title, message, **options):
@@ -24456,25 +25862,7 @@ class TTSApp:
         text.configure(state=tk.DISABLED)
 
         def restore_focus():
-            if getattr(self, "_is_closing", False):
-                return
-            try:
-                if not parent.winfo_exists():
-                    return
-                # Открытый после уведомления редактор сохраняет свой ввод.
-                current = parent.focus_get()
-                grab = parent.grab_current()
-                if any(
-                    widget is not None and widget.winfo_toplevel() is not parent
-                    for widget in (current, grab)
-                ):
-                    return
-                target = previous_focus
-                if target is None or not target.winfo_exists():
-                    target = parent
-                target.focus_set()
-            except tk.TclError:
-                pass
+            self._restore_focus_after_dialog(parent, previous_focus)
 
         def close(_event=None):
             # Tk 9/macOS иногда оставляет окно без фокуса даже после клика
@@ -24752,10 +26140,18 @@ class TTSApp:
                     raise OSError("Не удалось закрыть предыдущий индекс")
             if previous:
                 previous_ids = {id(value) for value in previous}
-                self._closing_processors = tuple(
-                    value for value in getattr(self, "_closing_processors", ())
-                    if id(value) not in previous_ids
-                )
+                lock = getattr(self, "_closing_processors_lock", None)
+                if lock is not None:
+                    with lock:
+                        self._closing_processors = tuple(
+                            value for value in getattr(self, "_closing_processors", ())
+                            if id(value) not in previous_ids
+                        )
+                else:
+                    self._closing_processors = tuple(
+                        value for value in getattr(self, "_closing_processors", ())
+                        if id(value) not in previous_ids
+                    )
                 processor._pending_previous_cache_processors = ()
             processor._open_sqlite_cache()
         except Exception as exc:
@@ -24820,23 +26216,38 @@ class TTSApp:
             except Exception:
                 self._retain_unsaved_synthesis_processor(processor)
                 raise
-        self._closing_processors = ()
-        self._closing_workers = ()
-        self._cache_processors = {}
-        if (getattr(self, "batch_processor", None) is None
-                and getattr(self, "direct_processor", None) is None):
-            self._shared_cache_dir = None
-            self._shared_cache = None
-            self._shared_processing_statuses = None
+        lock = getattr(self, "_shared_cache_lock", None)
+        if lock is not None:
+            with lock:
+                self._closing_processors = ()
+                self._closing_workers = ()
+                self._cache_processors = {}
+                if (getattr(self, "batch_processor", None) is None
+                        and getattr(self, "direct_processor", None) is None):
+                    self._shared_cache_dir = None
+                    self._shared_cache = None
+                    self._shared_processing_statuses = None
+        else:
+            self._closing_processors = ()
+            self._closing_workers = ()
+            self._cache_processors = {}
+            if (getattr(self, "batch_processor", None) is None
+                    and getattr(self, "direct_processor", None) is None):
+                self._shared_cache_dir = None
+                self._shared_cache = None
+                self._shared_processing_statuses = None
 
     def _retain_unsaved_synthesis_processor(self, processor):
         """Удерживает данные неудачной записи до повторного запуска или закрытия."""
-        self._closing_processors = tuple({
-            id(value): value
-            for value in tuple(getattr(self, "_closing_processors", ()))
-            + (processor,)
-            if value is not None
-        }.values())
+        lock = getattr(self, "_closing_processors_lock", None)
+        # Учёт ссылок не должен ждать дисковых операций под cache_lock.
+        with lock if lock is not None else nullcontext():
+            self._closing_processors = tuple({
+                id(value): value
+                for value in tuple(getattr(self, "_closing_processors", ()))
+                + (processor,)
+                if value is not None
+            }.values())
 
     @staticmethod
     def _synthesis_save_failure_message():
@@ -25217,10 +26628,6 @@ class TTSApp:
                 elif isinstance(w, (tk.Entry, ttk.Entry)):
                     if hasattr(w, 'selection_present') and w.selection_present():
                         text_to_copy = w.selection_get()
-                    else:
-                        sel = w.selection_range()
-                        if sel:
-                            text_to_copy = w.get()[sel[0]:sel[1]]
             except Exception:
                 pass
 
@@ -25243,12 +26650,6 @@ class TTSApp:
                     if hasattr(w, 'selection_present') and w.selection_present():
                         text_to_copy = w.selection_get()
                         w.delete(tk.SEL_FIRST, tk.SEL_LAST)
-                    else:
-                        sel = w.selection_range()
-                        if sel:
-                            start, end = sel
-                            text_to_copy = w.get()[start:end]
-                            w.delete(start, end)
             except Exception:
                 pass
 
@@ -25295,7 +26696,7 @@ class TTSApp:
                 return None
 
             kc = event.keycode
-            char = str(event.char)
+            char = str(event.char).lower()
 
             # Коды клавиш (Win: 67, 86, 88, 65, 90 / Linux: 54, 55, 53, 38, 52)
             # + Страховка через ASCII символы управления (\x03, \x16, \x18, \x01, \x1a)
@@ -25321,7 +26722,7 @@ class TTSApp:
         # 1. Физические события клавиш и виртуальное событие ведут в один обработчик.
         # Это сохраняет резервные коды клавиш для кириллицы и исключает двойную
         # вставку, когда Tk также генерирует стандартный <<Paste>>.
-        for w_class in ('Text', 'Entry', 'TEntry'):
+        for w_class in ('Text', 'Entry', 'TEntry', 'TSpinbox', 'TCombobox'):
             self.root.bind_class(w_class, '<<Paste>>', smart_paste)
             self.root.bind_class(w_class, '<Control-v>', smart_paste)
             self.root.bind_class(w_class, '<Control-V>', smart_paste)
@@ -25335,7 +26736,8 @@ class TTSApp:
             self.root.bind_class(w_class, '<Control-Z>', smart_undo_redo)
 
         # 2. Глобальный перехватчик для русской раскладки и нетипичных клавиатур
-        self.root.bind("<KeyPress>", handle_global_shortcuts, add="+")
+        # (включая модальные Toplevel-диалоги)
+        self.root.bind_all("<KeyPress>", handle_global_shortcuts, add="+")
 
     def get_status_color(self, status="info"):
         """Возвращает цвет статуса для текущего светлого/тёмного оформления."""
@@ -25344,7 +26746,10 @@ class TTSApp:
 
     def _register_palette_widget(self, widget, status="text"):
         """Запоминает семантический цвет статической подписи для смены темы."""
-        self._palette_widget_kinds[widget] = status
+        kinds = getattr(self, "_palette_widget_kinds", None)
+        if kinds is None:
+            kinds = self._palette_widget_kinds = {}
+        kinds[widget] = status
         return widget
 
     def _set_status_label(self, label, text, status="info"):
@@ -25644,7 +27049,14 @@ class TTSApp:
             "output_root": output_root,
             "files": [{"id": file_id, "path": paths[file_id]} for file_id in file_ids],
             "targets": prepared_targets,
-            "source_m4b_groups": copy.deepcopy(getattr(self, "_source_plan_groups", {})),
+            "source_m4b_groups": copy.deepcopy(
+                self._source_planning_group_records(preserve_physical=_config_bool(
+                    config.get("synthesis_m4b_preserve_physical_groups", True),
+                    default=True,
+                ))
+                if hasattr(self, "_source_planning_group_records")
+                else getattr(self, "_source_plan_groups", {})
+            ),
             "book_name": book,
             "m4b_template": str(config.get("synthesis_m4b_template", "") or ""),
             "mirror_relative": _config_bool(config.get("mirror_source_tree", True), default=True),
@@ -25656,6 +27068,8 @@ class TTSApp:
             book == resolve_source_book_name(getattr(self, "config", {}))
             and normalize_source_m4b_template(config.get("synthesis_m4b_template"))
             == normalize_source_m4b_template(getattr(self, "config", {}).get("synthesis_m4b_template"))
+            and _config_bool(config.get("synthesis_m4b_preserve_physical_groups", True), default=True)
+            == _config_bool(getattr(self, "config", {}).get("synthesis_m4b_preserve_physical_groups", True), default=True)
         )
         if any(item.get("format") == "m4b" for item in prepared_targets) and callable(reuse_runtime) and runtime_compatible:
             try:
@@ -25679,6 +27093,9 @@ class TTSApp:
                         "file_ids": tuple(record.get("file_ids", ())),
                         "name": str(record.get("group_name") or book),
                         "name_template": record.get("name_template"),
+                        **{key: str(record[key])
+                           for key in ("physical_group_id", "physical_group_name", "plan_origin_id", "plan_origin_name")
+                           if record.get(key)},
                         "metadata_overrides": copy.deepcopy(record.get("metadata_overrides", {})),
                     })
                 arguments["_m4b_groups_by_target"] = groups_by_target
@@ -25691,6 +27108,20 @@ class TTSApp:
             members = tuple(record.get("file_ids", ()))
             if not members:
                 continue
+            context["estimated_duration"] = float(
+                record.get("estimated_duration", context.get("estimated_duration", 0))
+                or 0
+            )
+            estimates = getattr(self, "_source_plan_estimates", {})
+            if estimates and all(file_id in estimates for file_id in members):
+                context["estimated_duration"] = sum(
+                    _finite_nonnegative_float(estimates[file_id], default=0.0)
+                    for file_id in members
+                )
+            context["estimated_chapters"] = len(members)
+            context["_source_paths"] = tuple(
+                paths[file_id] for file_id in members if file_id in paths
+            )
             first_index = int(context.get("first_index", 1))
             metadata_overrides = merge_metadata_overrides(record.get("metadata_overrides", {}))
             chapter_author = str(metadata_overrides.get(
@@ -25919,6 +27350,7 @@ class TTSApp:
         width_enabled_var = tk.BooleanVar(master=dialog, value=False)
         width_number_var = tk.StringVar(master=dialog, value="3")
         adaptive_width_var = tk.BooleanVar(master=dialog, value=False)
+        adaptive_choice = {"supported": False, "preferred": True}
         time_format_var = tk.StringVar(master=dialog, value="hms")
         preset_var = tk.StringVar(master=dialog)
 
@@ -26276,7 +27708,7 @@ class TTSApp:
                 # Оставляем запас под внутренние отступы и границу Label:
                 # на Aqua перенос ровно по ширине родителя может обрезать последнюю
                 # букву строки в компактном окне.
-                wraplength = max(240, width - 24)
+                wraplength = max(240, width - 36)
                 status_label.configure(wraplength=wraplength)
                 field_hint.configure(wraplength=wraplength)
             except (AttributeError, tk.TclError, TypeError, ValueError):
@@ -26341,6 +27773,9 @@ class TTSApp:
             if event.widget == dialog:
                 closed["value"] = True
                 cancel_pending_preview()
+                self._palette_widget_kinds.pop(field_hint, None)
+                self._palette_widget_kinds.pop(status_label, None)
+                self._status_label_kinds.pop(status_label, None)
 
         dialog.bind("<Destroy>", helper_destroyed, add="+")
 
@@ -26356,6 +27791,15 @@ class TTSApp:
             supports_start = field_name in spec["start_fields"]
             supports_width = field_name in spec["width_fields"]
             supports_adaptive = supports_width and context_kind not in {"timecode_line", "timecode_filename"}
+            if supports_adaptive and not adaptive_choice["supported"]:
+                adaptive_choice["supported"] = True
+                adaptive_width_var.set(adaptive_choice["preferred"])
+            elif not supports_adaptive and adaptive_choice["supported"]:
+                adaptive_choice["preferred"] = adaptive_width_var.get()
+                adaptive_choice["supported"] = False
+                adaptive_width_var.set(False)
+            elif supports_adaptive:
+                adaptive_choice["preferred"] = adaptive_width_var.get()
             if not supports_start and start_enabled_var.get():
                 start_enabled_var.set(False)
             if not supports_width and width_enabled_var.get():
@@ -26408,6 +27852,12 @@ class TTSApp:
                     start=(start_number_var.get() if start_enabled_var.get() else None),
                     width=(width_number_var.get() if width_enabled_var.get() else None),
                     adaptive=adaptive_width_var.get(),
+                    explicit_unpadded=(
+                        field_name in spec["width_fields"]
+                        and not width_enabled_var.get()
+                        and not adaptive_width_var.get()
+                        and context_kind not in {"timecode_line", "timecode_filename"}
+                    ),
                     time_format=(time_format_var.get() if context_kind == "timecode_line"
                                  and field_name in {"start", "end", "duration"} else None),
                 )
@@ -26427,6 +27877,12 @@ class TTSApp:
                     start=(start_number_var.get() if start_enabled_var.get() else None),
                     width=(width_number_var.get() if width_enabled_var.get() else None),
                     adaptive=adaptive_width_var.get(),
+                    explicit_unpadded=(
+                        field_name in spec["width_fields"]
+                        and not width_enabled_var.get()
+                        and not adaptive_width_var.get()
+                        and context_kind not in {"timecode_line", "timecode_filename"}
+                    ),
                     time_format=(time_format_var.get() if context_kind == "timecode_line"
                                  and field_name in {"start", "end", "duration"} else None),
                 )
@@ -26583,9 +28039,10 @@ class TTSApp:
         template_entry.focus_set()
         template_entry.icursor(tk.END)
 
-    def _open_template_full_preview(self, context_kind, template, preview_data, *, owner=None, preview_data_provider=None):
-        """Открывает весь read-only результат текущего черновика шаблона."""
+    def _open_template_full_preview(self, context_kind, template, preview_data, *, owner=None, preview_data_provider=None, plan_editor=None):
+        """Показывает результаты шаблона; редактор плана меняет только черновик."""
         owner = owner or self.root
+        plan_editor = plan_editor if context_kind == "source_group" else None
         snapshot = copy.deepcopy(dict(preview_data or {}))
         import_cache = (
             self._get_book_import_preview_cache()
@@ -26594,7 +28051,7 @@ class TTSApp:
         previous_grab = self.root.grab_current()
         window = tk.Toplevel(owner)
         window.withdraw()
-        window.title("Результат применения шаблона")
+        window.title("Предпросмотр плана групп" if plan_editor else "Результат применения шаблона")
         window.transient(owner)
         window.grab_set()
         window.minsize(560, 380)
@@ -26604,7 +28061,8 @@ class TTSApp:
         body.rowconfigure(2, weight=1)
         notice = ttk.Label(
             body, text=(
-                "Имена для текущего состава групп. Новое разбиение определяется параметрами плана."
+                str(snapshot.get("preview_notice") or
+                    "Имена для текущего состава групп. Новое разбиение определяется параметрами плана.")
                 if context_kind == "source_group"
                 else str(snapshot.get("preview_notice") or "Просмотр не применяет шаблон и не изменяет проект.")
             ),
@@ -26622,14 +28080,21 @@ class TTSApp:
         table_frame.grid(row=2, column=0, sticky=tk.NSEW)
         table_frame.columnconfigure(0, weight=1)
         table_frame.rowconfigure(0, weight=1)
-        columns = ("source", "result", "group", "path")
-        table = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse")
-        for key, heading, width in (
-            ("source", "Исходник / было", 220), ("result", "Результат", 280),
-            ("group", "Группа / том", 280), ("path", "Полный путь", 380),
-        ):
+        column_specs = (
+            (("result", "Группа", 480), ("chapters", "TXT", 90),
+             ("duration", "Оценка длительности", 200))
+            if context_kind == "source_group" else
+            (("source", "Исходник / было", 220), ("result", "Результат", 280),
+             ("group", "Группа / том", 280), ("path", "Полный путь", 380))
+        )
+        columns = tuple(item[0] for item in column_specs)
+        table = ttk.Treeview(
+            table_frame, columns=columns, show="headings",
+            selectmode="extended" if plan_editor else "browse",
+        )
+        for key, heading, width in column_specs:
             table.heading(key, text=heading)
-            table.column(key, width=width, minwidth=100, stretch=False)
+            table.column(key, width=width, minwidth=70, stretch=key == "result")
         table.grid(row=0, column=0, sticky=tk.NSEW)
         vertical = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=table.yview)
         vertical.grid(row=0, column=1, sticky=tk.NS)
@@ -26645,12 +28110,12 @@ class TTSApp:
         detail_scroll.grid(row=0, column=1, sticky=tk.NS)
         detail.configure(yscrollcommand=detail_scroll.set)
         footer = ttk.Frame(body)
-        footer.grid(row=4, column=0, sticky=tk.EW, pady=(8, 0))
+        footer.grid(row=5 if plan_editor else 4, column=0, sticky=tk.EW, pady=(8, 0))
         count = ttk.Label(footer, text="Расчёт полного результата…")
         count.pack(side=tk.LEFT)
         state = {"closed": False, "rows": (), "visible": (), "generation": 0, "calculation": 0,
                  "search_after": None, "after_ids": set(), "worker_running": False,
-                 "pending_request": None, "cancel_event": None}
+                   "pending_request": None, "cancel_event": None, "edit_buttons": []}
 
         def cancel_callbacks():
             for identifier in tuple(state["after_ids"]):
@@ -26689,12 +28154,25 @@ class TTSApp:
             except tk.TclError:
                 pass
 
-        ttk.Button(footer, text="Закрыть", command=close).pack(side=tk.RIGHT)
+        ttk.Button(footer, text="Отмена" if plan_editor else "Закрыть", command=close).pack(side=tk.RIGHT)
+
+        def accept_plan():
+            if state["closed"] or state["worker_running"] or not state["rows"]:
+                return
+            if plan_editor["accept"]() is not False:
+                close()
+
+        if plan_editor:
+            accept_button = ttk.Button(
+                footer, text="Использовать план", command=accept_plan, state=tk.DISABLED,
+            )
+            accept_button.pack(side=tk.RIGHT, padx=(0, 6))
+            state["edit_buttons"].append(accept_button)
 
         def copy_list():
             if state["closed"]:
                 return
-            values = ["Исходник / было\tРезультат\tГруппа / том\tПолный путь"]
+            values = ["\t".join(item[1] for item in column_specs)]
             for index in state["visible"]:
                 row = state["rows"][index]
                 values.append("\t".join(str(row[key]).replace("\t", " ").replace("\n", " ") for key in columns))
@@ -26774,6 +28252,8 @@ class TTSApp:
                 count.configure(text="Полный результат недоступен")
                 return
             state["rows"] = rows
+            for edit_button in state["edit_buttons"]:
+                edit_button.configure(state=tk.NORMAL if rows else tk.DISABLED)
             failed_books = sum(bool(row.get("error")) for row in rows)
             if context_kind == "book_import" and failed_books:
                 notice.configure(
@@ -26848,6 +28328,8 @@ class TTSApp:
             cancel_callbacks()
             state["search_after"] = None
             state["rows"] = ()
+            for edit_button in state["edit_buttons"]:
+                edit_button.configure(state=tk.DISABLED)
             filter_rows()
             count.configure(text="Расчёт полного результата…")
             try:
@@ -26857,7 +28339,8 @@ class TTSApp:
                 ))
                 notice.configure(
                     text=(
-                        "Имена для текущего состава групп. Новое разбиение определяется параметрами плана."
+                        str(current_snapshot.get("preview_notice") or
+                            "Имена для текущего состава групп. Новое разбиение определяется параметрами плана.")
                         if context_kind == "source_group"
                         else str(current_snapshot.get("preview_notice") or "Просмотр не применяет шаблон и не изменяет проект.")
                     ),
@@ -26871,6 +28354,36 @@ class TTSApp:
             except Exception as exc:
                 publish((), exc, calculation)
 
+        def replace_plan_snapshot(data):
+            nonlocal snapshot
+            if state["closed"]:
+                return
+            snapshot = copy.deepcopy(dict(data))
+            calculate()
+
+        def merge_plan_selection(with_previous=False):
+            if state["closed"] or state["worker_running"]:
+                return
+            indexes = tuple(sorted(int(item) for item in table.selection()))
+            if with_previous:
+                if len(indexes) != 1 or indexes[0] == 0:
+                    self._show_info("Части книги", "Выберите одну часть после первой.", parent=window)
+                    return
+                indexes = (indexes[0] - 1, indexes[0])
+            plan_editor["merge"](indexes, replace_plan_snapshot, window)
+
+        if plan_editor:
+            actions = ttk.Frame(body)
+            actions.grid(row=4, column=0, sticky=tk.EW, pady=(8, 0))
+            for label, with_previous in (
+                ("Присоединить к предыдущей…", True), ("Объединить выбранные…", False),
+            ):
+                edit_button = ttk.Button(
+                    actions, text=label, state=tk.DISABLED,
+                    command=lambda previous=with_previous: merge_plan_selection(previous),
+                )
+                edit_button.pack(side=tk.LEFT, padx=(0, 6))
+                state["edit_buttons"].append(edit_button)
         if preview_data_provider is not None:
             ttk.Button(footer, text="Обновить", command=calculate).pack(side=tk.RIGHT, padx=(0, 6))
 
@@ -26889,7 +28402,7 @@ class TTSApp:
         window.bind("<Destroy>", destroyed, add="+")
         window.bind("<Escape>", lambda _event: close())
         window.protocol("WM_DELETE_WINDOW", close)
-        window.bind("<Configure>", lambda event: notice.configure(wraplength=max(320, event.width - 30)) if event.widget == window else None, add="+")
+        body.bind("<Configure>", lambda event: notice.configure(wraplength=max(320, event.width - 24)) if event.widget == body else None, add="+")
         self._center_popup(window, 960, 620, fit_screen=True, owner=owner)
         windows = getattr(self, "_appearance_popup_windows", None)
         if windows is None:
@@ -27499,7 +29012,7 @@ class TTSApp:
         # что и закрытие окна; иначе Tk завершает процесс сразу.
         self.root.createcommand("::tk::mac::Quit", self.on_closing)
         # Универсальные хоткеи для работы с буфером обмена
-        for widget_cls in ("Text", "Entry", "TEntry"):
+        for widget_cls in ("Text", "Entry", "TEntry", "TSpinbox", "TCombobox"):
             self.root.bind_class(
                 widget_cls, "<<Paste>>", self._paste_clipboard_once
             )
@@ -27838,12 +29351,15 @@ class TTSApp:
         if modal:
             popup.grab_set()
 
-        ttk.Label(popup, text=message, font=("", 10)).pack(pady=(15, 5))
+        ttk.Label(popup, text=message, font=("", 10), wraplength=340, justify=tk.CENTER).pack(padx=16, pady=(15, 5))
         bar = ttk.Progressbar(popup, mode='indeterminate')
-        bar.pack(fill=tk.X, padx=20, pady=5)
+        bar.pack(fill=tk.X, padx=20, pady=(5, 14))
         bar.start(10)
 
-        self._center_popup(popup, 320, 100)  # Показываем настроенное окно по центру.
+        popup.update_idletasks()
+        width = max(340, min(480, popup.winfo_reqwidth() + 24))
+        height = max(104, popup.winfo_reqheight() + 8)
+        self._center_popup(popup, width, height, fit_screen=True)  # Показываем настроенное окно по центру.
 
         return popup
 
@@ -28259,29 +29775,22 @@ class TTSApp:
             self._source_session_save_after_id = None
         self._is_closing = True
 
-        appearance_after_id = getattr(self, "_appearance_check_after_id", None)
-        if appearance_after_id is not None:
-            try:
-                self.root.after_cancel(appearance_after_id)
-            except tk.TclError:
-                pass
-            self._appearance_check_after_id = None
-
-        restore_after_id = getattr(self, "_mac_restore_refresh_after_id", None)
-        if restore_after_id is not None:
-            try:
-                self.root.after_cancel(restore_after_id)
-            except tk.TclError:
-                pass
-            self._mac_restore_refresh_after_id = None
-
-        settings_after_id = getattr(self, "_settings_save_after_id", None)
-        if settings_after_id is not None:
-            try:
-                self.root.after_cancel(settings_after_id)
-            except tk.TclError:
-                pass
-            self._settings_save_after_id = None
+        for after_attr in (
+            "_appearance_check_after_id",
+            "_mac_restore_refresh_after_id",
+            "_settings_save_after_id",
+            "_cache_ui_filter_after_id",
+            "_normalizer_preview_after_id",
+            "_task_notification_after_id",
+            "_mac_startup_focus_after_id",
+        ):
+            after_id = getattr(self, after_attr, None)
+            if after_id is not None:
+                try:
+                    self.root.after_cancel(after_id)
+                except tk.TclError:
+                    pass
+                setattr(self, after_attr, None)
 
         if hasattr(self, "_playback_lock"):
             self.stop_audio_playback()
@@ -28364,6 +29873,90 @@ class TTSApp:
         if hasattr(self, 'lbl_exp_delay'): self.lbl_exp_delay.config(text="300")
         if hasattr(self, 'lbl_exp_decay'): self.lbl_exp_decay.config(text="0.3")
 
+    def _register_scrollable_canvas(self, canvas):
+        """Регистрирует прокручиваемый Canvas для обновления фона при смене темы."""
+        canvases = getattr(self, "_scrollable_canvases", None)
+        if canvases is None:
+            canvases = self._scrollable_canvases = set()
+        canvases.add(canvas)
+        try:
+            bg = ttk.Style(canvas).lookup("TFrame", "background")
+            if bg:
+                canvas.configure(background=bg)
+        except (AttributeError, tk.TclError):
+            pass
+
+        def _forget_canvas(event):
+            if event.widget == canvas:
+                canvases.discard(canvas)
+
+        try:
+            canvas.bind("<Destroy>", _forget_canvas, add="+")
+        except (AttributeError, tk.TclError):
+            pass
+        return canvas
+
+    def _bind_dialog_canvas_mousewheel(self, toplevel, canvas, inner_frame=None):
+        """Привязывает колёсико/трекпад ко всем дочерним виджетам прокручиваемого диалога."""
+        self._register_scrollable_canvas(canvas)
+
+        def _is_descendant(widget):
+            current = widget
+            while current is not None:
+                if current is canvas:
+                    return True
+                if current is toplevel:
+                    return False
+                current = getattr(current, "master", None)
+            return False
+
+        def _handle_wheel(event):
+            try:
+                if not canvas.winfo_exists() or not _is_descendant(event.widget):
+                    return
+                if inner_frame is not None and inner_frame.winfo_reqheight() <= canvas.winfo_height():
+                    return
+                delta = getattr(event, "delta", 0)
+                if delta:
+                    # На macOS Cocoa delta может быть ±1..±10; целочисленное
+                    # деление delta / 120 давало бы 0 и парализовало прокрутку.
+                    step = (-1 if delta > 0 else 1) * max(1, round(abs(delta) / 120))
+                    canvas.yview_scroll(step, "units")
+                elif getattr(event, "num", None) == 4:
+                    canvas.yview_scroll(-3, "units")
+                elif getattr(event, "num", None) == 5:
+                    canvas.yview_scroll(3, "units")
+                else:
+                    return
+                return "break"
+            except (AttributeError, tk.TclError, TypeError, ValueError):
+                pass
+
+        wheel_sequences = ("<MouseWheel>", "<Button-4>", "<Button-5>")
+        for sequence in wheel_sequences:
+            toplevel.bind(sequence, _handle_wheel, add="+")
+
+        bound_fields = set()
+
+        def _bind_field_wheel(widget):
+            if (
+                isinstance(widget, (tk.Spinbox, ttk.Spinbox, ttk.Combobox))
+                and widget not in bound_fields
+                and _is_descendant(widget)
+            ):
+                # Привязка окна выполняется после класса: без раннего перехвата
+                # колесо одновременно прокручивало форму и меняло её параметры.
+                for sequence in wheel_sequences:
+                    widget.bind(sequence, _handle_wheel, add="+")
+                bound_fields.add(widget)
+
+        toplevel.bind("<Map>", lambda event: _bind_field_wheel(event.widget), add="+")
+        pending = list(canvas.winfo_children())
+        while pending:
+            widget = pending.pop()
+            _bind_field_wheel(widget)
+            pending.extend(widget.winfo_children())
+
     def _refresh_status_colors(self):
         """Перекрашивает постоянные статусы, не меняя их текущий смысл."""
         if hasattr(self, "tree"):
@@ -28393,6 +29986,17 @@ class TTSApp:
                     label.config(foreground=self.get_status_color(status))
             except tk.TclError:
                 pass
+
+        for canvas in tuple(getattr(self, "_scrollable_canvases", ())):
+            try:
+                if canvas.winfo_exists():
+                    bg = ttk.Style(canvas).lookup("TFrame", "background")
+                    if bg:
+                        canvas.configure(background=bg)
+                else:
+                    self._scrollable_canvases.discard(canvas)
+            except (AttributeError, tk.TclError):
+                self._scrollable_canvases.discard(canvas)
 
         appearance_windows = set(getattr(self, "_task_notification_windows", ()))
         appearance_windows.update(getattr(self, "_appearance_popup_windows", ()))
@@ -28515,6 +30119,7 @@ class TTSApp:
 
 
     def update_config_from_ui(self):
+        """Собирает сохраняемые поля интерфейса в конфигурацию текущего экземпляра."""
         for key, var in list(self.settings_vars.items()):
             if key == "direct_apply_tags":
                 continue
@@ -28719,6 +30324,7 @@ class TTSApp:
             self._refresh_global_normalizer_settings_summary,
             self._refresh_normalizer_scope_status,
             self._refresh_audio_profile_summaries,
+            self._sync_source_duration_settings,
         ):
             try:
                 refresh()
@@ -28821,7 +30427,7 @@ class TTSApp:
         return _config_group_rules_data()
 
     def set_ui_from_config(self):
-        """Заполняет поля интерфейса из ``self.config`` с полной блокировкой событий отслеживания."""
+        """Загружает конфигурацию в поля без автосохранения промежуточных значений."""
         self._is_updating_ui = True
         try:
             self.ensure_dirs()
@@ -28833,20 +30439,19 @@ class TTSApp:
                         child.destroy()
                     self.separator_entries.clear()
 
-                    raw_seps = str(self.config.get("separator_symbols", "")).strip()
-                    if not raw_seps:
-                        raw_seps = DEFAULT_CONFIG["separator_symbols"]
-                        self.config["separator_symbols"] = raw_seps
-
-                    raw_seps = raw_seps.replace("\\n", "\n").replace(",", "\n")
+                    # Пустой список означает, что пользователь удалил все строки.
+                    # Запятые делят только старый однострочный формат, как в TTSProcessor.
+                    raw_seps = str(self.config.get(
+                        "separator_symbols", DEFAULT_CONFIG["separator_symbols"]
+                    ))
+                    raw_seps = raw_seps.replace("\\n", "\n")
+                    if "," in raw_seps and "\n" not in raw_seps:
+                        raw_seps = raw_seps.replace(",", "\n")
                     seps_list = [s.strip() for s in raw_seps.split("\n") if s.strip()]
 
                     for sep in seps_list:
                         self.add_separator_row(sep)
 
-                    if not self.separator_entries:
-                        for default_sep in DEFAULT_CONFIG["separator_symbols"].split("\n"):
-                            self.add_separator_row(default_sep)
                 except Exception as e:
                     logging.error(f"Ошибка загрузки разделителей: {e}")
 
@@ -29115,18 +30720,18 @@ class TTSApp:
 
         vars_dict = {
             "api": (tk.BooleanVar(value=True), "API и Лимиты (без токена)"),
-            "folders": (tk.BooleanVar(value=True), "Пути к папкам"),
+            "folders": (tk.BooleanVar(value=True), "Пути к папкам (включая прямой синтез)"),
             "source_tree": (
                 tk.BooleanVar(value=True),
                 "Дерево исходников и зеркальные подпапки",
             ),
             "pauses": (tk.BooleanVar(value=True), "Паузы и Разделители"),
-            "cache": (tk.BooleanVar(value=True), "Настройки Кэша"),
+            "cache": (tk.BooleanVar(value=True), "Настройки Кэша и Очистки"),
             "normalizer": (
                 tk.BooleanVar(value=True),
                 "Нормализатор и применение глоссария",
             ),
-            "effects": (tk.BooleanVar(value=True), "Эффекты (Скорость, Тон)"),
+            "effects": (tk.BooleanVar(value=True), "Эффекты (Скорость, Тон, Эхо)"),
             "tags": (
                 tk.BooleanVar(value=True),
                 "Вывод, аудиопрофили и Теги ID3",
@@ -29285,23 +30890,22 @@ class TTSApp:
             "muted",
         ).pack(anchor=tk.W, pady=(0, 5))
         # ``selectmode="extended"`` разрешает множественное выделение.
-        # Имя находится в штатной колонке ``#0`` Treeview. Дополнительная
-        # колонка ``filename`` дала бы в режиме подпапок три колонки и
-        # дублировала бы имя. Скрываем её через ``displaycolumns``.
-        # Поле ``filename`` сохраняем во внутренних значениях для
-        # совместимости со старыми обратными вызовами.
+        # Имя находится в #0; filename сохраняет старое внутреннее значение.
+        # До готовности аудио показывается оценка; готовые выходы дают длительность.
         self.tree = ttk.Treeview(
             list_frame,
-            columns=("status", "filename"),
+            columns=("status", "filename", "duration"),
             show="tree headings",
             selectmode="extended",
-            displaycolumns=("status",),
+            displaycolumns=("duration", "status"),
         )
         if sys.platform == "darwin":
             self._bind_mac_treeview_clicks(self.tree)
         self.tree.bind("<Map>", self._on_source_tree_map, add="+")
         self.tree.heading("#0", text="Имя файла")
         self.tree.heading("status", text="Статус")
+        self.tree.heading("duration", text="Длительность")
+        self.tree.column("duration", width=205, minwidth=150, anchor=tk.CENTER, stretch=False)
         # Статус включает текущий формат фоновой сборки FFmpeg, поэтому ему
         # требуется немного больше места; колонка имени остаётся адаптивной.
         self.tree.column("status", width=190, minwidth=150, anchor=tk.CENTER)
@@ -29390,17 +30994,15 @@ class TTSApp:
         # живая переменная предотвращает расхождение поля настроек и конфигурации выполнения.
         self.settings_vars["output_dir"] = self.source_output_dir_var
 
-        # Настройки очереди раньше занимали несколько строк прямо под
-        # прогресс-барами. Сохраняем те же основные переменные (их читают
-        # фоновый обработчик и импорт или сброс конфигурации), но показываем редактор в
-        # отдельном компактном окне.  Временные значения окна создаются
-        # ниже; до нажатия «Применить» они не влияют на текущий запуск.
+        # Основные переменные читают обработчик синтеза и импорт настроек.
+        # Диалог редактирует отдельный снимок до нажатия «Применить».
         self.settings_vars["skip_existing"] = tk.BooleanVar(
             value=_config_bool(self.config.get("skip_existing", True), default=True)
         )
         self.include_subdirs_var = tk.BooleanVar(
             value=_config_bool(self.config.get("include_subdirs", False))
         )
+        self.settings_vars["include_subdirs"] = self.include_subdirs_var
         self.batch_prepared_text_var = tk.BooleanVar(value=False)
 
         # Кнопка и однострочная расшифровка оставляют основную вкладку
@@ -29714,13 +31316,13 @@ class TTSApp:
         )
 
     def _create_source_synthesis_settings_dialog(self):
-        """Создаёт невидимые элементы для старых ссылок фоновых потоков.
+        """Создаёт скрытые элементы для блокировки параметров синтеза.
 
         Пакетный фоновый обработчик и процедуры блокировки обращаются к
         ``chk_*``/``*_entry`` напрямую. Эти виджеты не размещаются
-        геометрическим менеджером: пользователь редактирует подготовленные копии в
-        отдельном окне. Ссылки на виджеты сохраняются для фоновых обратных
-        вызовов и импорта старых конфигураций.
+        геометрическим менеджером: пользователь редактирует копии значений в
+        отдельном окне. Виджеты остаются доступны обработчикам блокировки
+        и синхронизации настроек.
         """
         compat = ttk.Frame(self.tab_main)
         self._source_settings_compat_frame = compat
@@ -29782,6 +31384,11 @@ class TTSApp:
         except (AttributeError, tk.TclError, TypeError, ValueError):
             reflow_value = False
         reflow = _config_bool(reflow_value, default=False)
+        preserve_physical = _config_bool(
+            self.config.get("synthesis_m4b_preserve_physical_groups", True),
+            default=True,
+        )
+        physical_text = "подпапки: сохранять" if preserve_physical else "подпапки: объединять"
         book_name = resolve_source_book_name(self.config)
         try:
             reflow_limit = float(self.synthesis_m4b_reflow_minutes_var.get())
@@ -29805,14 +31412,14 @@ class TTSApp:
             label,
             (
                 f"Книга: {book_name} · пропуск готовых: {skip} · дерево: {include} · "
-                f"подготовленный текст: {prepared} · {reflow_text}"
+                f"подготовленный текст: {prepared} · {physical_text} · {reflow_text}"
             ),
             reserve=reserve,
             fallback_chars=96,
         )
 
     def open_source_synthesis_settings_dialog(self):
-        """Открывает отложенные настройки вкладки «Синтез из папки»."""
+        """Редактирует настройки синтеза, сохраняя их после «Применить»."""
         if any(
             (
                 getattr(self, "_source_plan_running", False),
@@ -29894,27 +31501,9 @@ class TTSApp:
             except tk.TclError:
                 pass
 
-        def scroll_source_settings(event):
-            try:
-                delta = getattr(event, "delta", 0)
-                if delta:
-                    body_canvas.yview_scroll(
-                        -1 * int(delta / 120 or (-1 if delta < 0 else 1)),
-                        "units",
-                    )
-                elif getattr(event, "num", None) == 4:
-                    body_canvas.yview_scroll(-3, "units")
-                elif getattr(event, "num", None) == 5:
-                    body_canvas.yview_scroll(3, "units")
-            except (AttributeError, tk.TclError, TypeError, ValueError):
-                pass
-
         body.bind("<Configure>", sync_source_settings_scroll, add="+")
         body_canvas.bind("<Configure>", sync_source_settings_scroll, add="+")
-        for wheel_widget in (body_canvas, body):
-            wheel_widget.bind("<MouseWheel>", scroll_source_settings, add="+")
-            wheel_widget.bind("<Button-4>", scroll_source_settings, add="+")
-            wheel_widget.bind("<Button-5>", scroll_source_settings, add="+")
+        self._bind_dialog_canvas_mousewheel(dialog, body_canvas, body)
 
         staged = {
             "book_name": tk.StringVar(
@@ -29938,6 +31527,14 @@ class TTSApp:
             "auto_split_long": tk.BooleanVar(
                 value=_config_bool(
                     self.config.get("source_m4b_auto_split_long", True),
+                    default=True,
+                )
+            ),
+            "preserve_physical_groups": tk.BooleanVar(
+                value=_config_bool(
+                    self.config.get(
+                        "synthesis_m4b_preserve_physical_groups", True
+                    ),
                     default=True,
                 )
             ),
@@ -30019,6 +31616,7 @@ class TTSApp:
                 ).expanduser()),
                 "synthesis_m4b_template": name_template,
                 "synthesis_m4b_album_template": str(staged["m4b_album_template"].get() or ""),
+                "synthesis_m4b_preserve_physical_groups": bool(staged["preserve_physical_groups"].get()),
             })
 
         ttk.Button(
@@ -30063,34 +31661,42 @@ class TTSApp:
             text="Автоматически делить книги длиннее 24 часов (тома до 23:50)",
             variable=staged["auto_split_long"],
         ).grid(row=2, column=0, columnspan=2, sticky=tk.W, pady=(5, 0))
+        ttk.Checkbutton(
+            m4b_frame,
+            text="Сохранять границы физических подпапок при разбиении",
+            variable=staged["preserve_physical_groups"],
+        ).grid(row=3, column=0, columnspan=2, sticky=tk.W, pady=(3, 0))
         reflow_check = ttk.Checkbutton(
             m4b_frame,
             text="Перестроить части по фактической длительности",
             variable=staged["reflow"],
         )
-        reflow_check.grid(row=3, column=0, columnspan=2, sticky=tk.W, pady=(3, 0))
+        reflow_check.grid(row=4, column=0, columnspan=2, sticky=tk.W, pady=(3, 0))
         ttk.Label(m4b_frame, text="Лимит части, мин:").grid(
-            row=4, column=0, sticky=tk.W, pady=(5, 1)
+            row=5, column=0, sticky=tk.W, pady=(5, 1)
         )
         reflow_entry = ttk.Entry(
             m4b_frame, textvariable=staged["reflow_minutes"], width=10
         )
-        reflow_entry.grid(row=4, column=1, sticky=tk.W, pady=(5, 1))
+        reflow_entry.grid(row=5, column=1, sticky=tk.W, pady=(5, 1))
         m4b_hint_shell, _m4b_hint_body, _m4b_hint_toggle = (
             self._make_collapsible_hint(
                 m4b_frame,
                 (
-                    "Пустой шаблон имени использует имя виртуальной группы, "
-                    "а без подготовленного плана — {book}. Номер тома: "
-                    "{volume}; {volume:10} начинает с 10, а {volume:03d} "
-                    "добавляет ведущие нули. Также доступны {book}, {name}, "
-                    "{range}, {first_name}, {last_name}, {part}, {parts}. "
+                    "Пустой шаблон имени сохраняется как {book} (без диапазона "
+                    "глав). Номер тома: {volume}; {volume:10} начинает с 10, а "
+                    "{volume:03d} добавляет ведущие нули. Также доступны {book}, "
+                    "{name}, {range}, {first_name}, {last_name}, {part}, {parts}. "
                     "Границы проходят только между целыми TXT; длинная глава "
                     "не режется. При включённой защите 24 часов, фактическом "
                     "переразбиении или собственном лимите окончательные M4B "
                     "публикуются после проверки всей книги, но измерение и "
                     "AAC-подготовка идут в фоне. Без этих проверок фиксированные "
                     "непересекающиеся части сразу собираются в готовые файлы. "
+                    "Флажок сохранения физических подпапок удерживает границы "
+                    "томов при автоматическом разбиении. При его снятии новый "
+                    "план можно строить по всей очереди; уже принятый виртуальный "
+                    "план сохраняется до пересоздания или сброса. "
                     "При пропуске готовых файлов полностью неизменённая книга "
                     "не измеряется и не подготавливается повторно; если отсутствует "
                     "соседний том, может понадобиться чтение кэша всей книги. "
@@ -30098,14 +31704,14 @@ class TTSApp:
                     "имеет приоритет над тегом из настроек; стандартный "
                     "{book} используется как запасной вариант."
                 ),
-                title="О ручном разбиении",
+                title="О сборке M4B",
                 wraplength=540,
                 initially_open=False,
                 resize_toplevel=True,
             )
         )
         m4b_hint_shell.grid(
-            row=5,
+            row=6,
             column=0,
             columnspan=2,
             sticky=tk.EW,
@@ -30184,6 +31790,9 @@ class TTSApp:
                 candidate["source_m4b_auto_split_long"] = bool(
                     staged["auto_split_long"].get()
                 )
+                candidate["synthesis_m4b_preserve_physical_groups"] = bool(
+                    staged["preserve_physical_groups"].get()
+                )
                 candidate["synthesis_m4b_template"] = m4b_template
                 candidate["synthesis_m4b_album_template"] = m4b_album_template
                 candidate["source_book_name"] = book_name
@@ -30200,6 +31809,9 @@ class TTSApp:
             old_include = bool(self.include_subdirs_var.get())
             old_template = self._current_source_m4b_template()
             old_book_name = resolve_source_book_name(self.config)
+            old_preserve_physical = _config_bool(
+                self.config.get("synthesis_m4b_preserve_physical_groups", True), default=True
+            )
             current_groups = None
             if getattr(self, "_source_plan_groups", {}):
                 try:
@@ -30222,7 +31834,8 @@ class TTSApp:
                 self._source_plan_album_template = m4b_album_template
             finally:
                 self._is_updating_ui = False
-            if old_book_name != book_name:
+            if (old_book_name != book_name
+                    or old_preserve_physical != candidate["synthesis_m4b_preserve_physical_groups"]):
                 self._source_plan_dirty = True
                 self._invalidate_source_runtime_m4b_plan()
             self._refresh_source_settings_summary()
@@ -30256,7 +31869,7 @@ class TTSApp:
             dialog.minsize(540, 390)
         except (AttributeError, tk.TclError):
             pass
-        self._center_popup(dialog, 660, 490, fit_screen=True)
+        self._center_popup(dialog, 660, 565, fit_screen=True)
 
     # --- Вкладка "Прямой синтез" ---
     def setup_direct_tab(self):
@@ -30276,8 +31889,17 @@ class TTSApp:
         ttk.Label(header_frame, text="Шрифт:").pack(side=tk.RIGHT, padx=5)
         font_cb.bind("<<ComboboxSelected>>", lambda e: self.root.after(10, self.update_fonts))
 
-        self.direct_text = tk.Text(frame, wrap=tk.WORD, height=7, undo=True, maxundo=50)
-        self.direct_text.grid(row=1, column=0, sticky="nsew", pady=5)
+        direct_text_frame = ttk.Frame(frame)
+        direct_text_frame.grid(row=1, column=0, sticky="nsew", pady=5)
+        direct_text_frame.columnconfigure(0, weight=1)
+        direct_text_frame.rowconfigure(0, weight=1)
+        self.direct_text = tk.Text(direct_text_frame, wrap=tk.WORD, height=7, undo=True, maxundo=50)
+        direct_text_scroll = ttk.Scrollbar(
+            direct_text_frame, orient=tk.VERTICAL, command=self.direct_text.yview
+        )
+        self.direct_text.configure(yscrollcommand=direct_text_scroll.set)
+        self.direct_text.grid(row=0, column=0, sticky="nsew")
+        direct_text_scroll.grid(row=0, column=1, sticky="ns")
 
         ctrl_frame = ttk.Frame(frame)
         ctrl_frame.grid(row=2, column=0, sticky="ew", pady=(5, 0))
@@ -30648,6 +32270,17 @@ class TTSApp:
             ).pack(pady=10)
             return
 
+        # Нижняя панель статуса и кнопки запуска пакуется первой с side=tk.BOTTOM,
+        # чтобы компактная высота окна или раскрытая подсказка полей не выталкивали
+        # основную кнопку импорта за пределы экрана.
+        import_footer = ttk.Frame(frame)
+        import_footer.pack(side=tk.BOTTOM, fill=tk.X, pady=(3, 2))
+        self.lbl_import_status = ttk.Label(import_footer, text="", foreground=self.get_status_color("info"))
+        self.lbl_import_status.pack(pady=(2, 2))
+        self._status_label_kinds[self.lbl_import_status] = "info"
+        self.btn_import_start = ttk.Button(import_footer, text="⚡ Извлечь и нарезать", command=self.start_import)
+        self.btn_import_start.pack(pady=(2, 2))
+
         # Очередь существует только в текущем сеансе: абсолютные пути к книгам
         # не попадают в переносимые настройки пользователя.
         file_frame = ttk.LabelFrame(
@@ -30655,7 +32288,7 @@ class TTSApp:
             text="Исходные книги (EPUB, FB2, DOCX, TXT)",
             padding=8,
         )
-        file_frame.pack(fill=tk.BOTH, pady=(3, 2))
+        file_frame.pack(fill=tk.BOTH, expand=True, pady=(3, 2))
 
         self.import_filepaths = []
         # Поле оставлено как совместимый указатель на последний выбранный путь:
@@ -30921,13 +32554,7 @@ class TTSApp:
             pady=5,
         )
 
-        # Кнопка и статус
-        self.lbl_import_status = ttk.Label(frame, text="", foreground=self.get_status_color("info"))
-        self.lbl_import_status.pack(pady=(3, 2))
-        self._status_label_kinds[self.lbl_import_status] = "info"
-
-        self.btn_import_start = ttk.Button(frame, text="⚡ Извлечь и нарезать", command=self.start_import)
-        self.btn_import_start.pack(pady=(3, 2))
+        # Кнопка и статус размещены в import_footer (side=tk.BOTTOM) выше.
         self.settings_vars["import_single_file"].trace_add(
             "write", lambda *_args: self._update_import_queue_actions()
         )
@@ -31894,8 +33521,19 @@ class TTSApp:
         )
         if sys.platform == "darwin":
             self._bind_mac_treeview_clicks(self.export_tree)
+        def _export_tree_select_all_key(event):
+            kc = getattr(event, "keycode", None)
+            ch = str(getattr(event, "char", "")).lower()
+            if kc in (0, 65, 38) or ch in ("a", "ф", "\x01"):
+                return self._tree_select_all(event)
+            return None
+
         self.export_tree.bind("<Control-a>", self._tree_select_all)
+        self.export_tree.bind("<Control-A>", self._tree_select_all)
         self.export_tree.bind("<Command-a>", self._tree_select_all)
+        self.export_tree.bind("<Command-A>", self._tree_select_all)
+        self.export_tree.bind("<Control-KeyPress>", _export_tree_select_all_key, add="+")
+        self.export_tree.bind("<Command-KeyPress>", _export_tree_select_all_key, add="+")
 
         self.export_tree.heading(
             "#0",
@@ -32003,11 +33641,16 @@ class TTSApp:
         self.group_settings_frame = ttk.LabelFrame(top_pane, text="Настройки", padding=5)
         top_pane.add(self.group_settings_frame, weight=1)
 
+        export_pane_width = None
+
         def resize_export_panes(event):
             """Сохраняет читаемую ширину дерева на небольших экранах."""
+            nonlocal export_pane_width
             width = int(getattr(event, "width", 0) or top_pane.winfo_width())
-            if width <= 1:
+            # Перенос полей не должен возвращать sash в исходное положение.
+            if width <= 1 or width == export_pane_width:
                 return
+            export_pane_width = width
             # Редактору группы нужно около 480 px, но дерево не должно сжиматься
             # до одинаковых обрезанных названий соседних томов.
             tree_width = min(
@@ -32072,9 +33715,10 @@ class TTSApp:
             self._make_collapsible_hint(
                 self.grp_tab_template,
                 (
-                    "Для автоматического имени группы доступны {num} и "
-                    "{num:N}. Вариант {num:N} начинает нумерацию с N; "
-                    "разрядность диапазона подбирается автоматически. "
+                    "Для автоматического имени группы доступны {num}, {num:N}, "
+                    "{num:03d}, {num:N:03d} и {num:00d} ({num:auto}). "
+                    "Вариант {num:N} начинает нумерацию с N (в пакетной "
+                    "«Авто-разбивке» разрядность диапазона подбирается автоматически). "
                     "Вариант {num:00d} включает адаптивные ведущие нули: "
                     "после группы 10 вся серия станет 01, 02, …, 10, "
                     "а после 100 — 001, 002, …, 100. "
@@ -32089,9 +33733,7 @@ class TTSApp:
         group_template_hint.pack(fill=tk.X, pady=(2, 0))
         self.group_template_hint = group_template_hint
 
-        # Все основные поля помещаются в пять компактных строк. Разметка только
-        # на ttk не создаёт непрозрачного Canvas, который на Aqua/Tk 9 мог
-        # выглядеть белой полосой на фоне нативной вкладки.
+        # Нативные ttk-контейнеры сохраняют фон вкладки на Aqua/Tk.
         self.grp_basic_content = ttk.Frame(self.grp_tab_basic)
         self.grp_basic_content.pack(fill=tk.BOTH, expand=True)
         self.grp_basic_content.columnconfigure(1, weight=1)
@@ -32121,7 +33763,7 @@ class TTSApp:
             text="Склеить файлы в один трек",
             variable=self.grp_merge_var,
         )
-        self.chk_merge.pack(side=tk.LEFT)
+        self.chk_merge.grid(row=0, column=0, sticky=tk.W)
 
         self.grp_subfolder_var = tk.BooleanVar(value=True)
         self.grp_subfolder_var.trace_add("write", self.save_export_item_settings)
@@ -32133,7 +33775,7 @@ class TTSApp:
             text="Сохранять в подпапку",
             variable=self.grp_subfolder_var,
         )
-        self.chk_subfolder.pack(side=tk.LEFT, padx=(6, 0))
+        self.chk_subfolder.grid(row=0, column=1, sticky=tk.W, padx=(6, 0))
         self.lbl_subfolder_hint = self._register_palette_widget(
             ttk.Label(
                 self.grp_basic_content,
@@ -32150,15 +33792,16 @@ class TTSApp:
 
         pauses_row = ttk.Frame(self.grp_basic_content)
         pauses_row.grid(row=3, column=0, columnspan=4, sticky=tk.W, pady=2)
-        ttk.Label(pauses_row, text="Паузы (мс):").grid(
-            row=0, column=0, sticky=tk.W, padx=(0, 6)
-        )
+        pauses_title = ttk.Label(pauses_row, text="Паузы (мс):")
+        pauses_title.grid(row=0, column=0, sticky=tk.W, padx=(0, 6))
+        pause_fields = []
         for column, (label, variable_name, entry_name) in enumerate((
             ("Начало", "grp_pause_start_var", "ent_pause_start"),
             ("Между", "grp_pause_var", "ent_pause"),
             ("Конец", "grp_pause_end_var", "ent_pause_end"),
         )):
-            ttk.Label(pauses_row, text=label).grid(
+            field_label = ttk.Label(pauses_row, text=label)
+            field_label.grid(
                 row=0, column=column * 2 + 1, padx=(0 if column == 0 else 8, 4)
             )
             variable = tk.IntVar(value=0)
@@ -32167,6 +33810,7 @@ class TTSApp:
             entry = ttk.Entry(pauses_row, textvariable=variable, width=7)
             entry.grid(row=0, column=column * 2 + 2)
             setattr(self, entry_name, entry)
+            pause_fields.append((field_label, entry))
 
         self.btn_mass_apply_basic = ttk.Button(
             self.grp_tab_mass,
@@ -32178,17 +33822,21 @@ class TTSApp:
         # -- Вкладка: Теги --
         tag_grid = ttk.Frame(self.grp_tab_tags)
         tag_grid.pack(fill=tk.X, pady=(0, 2))
+        tag_fields = []
 
         def add_grp_tag(parent, label, var_name, r, c):
-            ttk.Label(parent, text=label).grid(
+            field_label = ttk.Label(parent, text=label)
+            field_label.grid(
                 row=r, column=c, sticky=tk.W, pady=0, padx=2
             )
             var = tk.StringVar()
             var.trace_add("write", self.save_export_item_settings)
             setattr(self, var_name, var)
-            ttk.Entry(parent, textvariable=var).grid(
+            entry = ttk.Entry(parent, textvariable=var)
+            entry.grid(
                 row=r, column=c + 1, sticky="ew", pady=0, padx=5
             )
+            tag_fields.append((field_label, entry, r, c))
 
         add_grp_tag(tag_grid, "Исполнитель:", "grp_artist_var", 0, 0)
         add_grp_tag(tag_grid, "Исп. альбома:", "grp_album_artist_var", 1, 0)
@@ -32206,20 +33854,22 @@ class TTSApp:
         ttk.Label(cov_frame, text="Обложка:").pack(side=tk.LEFT, padx=(2, 5))
         self.grp_cover_var = tk.StringVar()
         self.grp_cover_var.trace_add("write", self.save_export_item_settings)
-        ttk.Entry(cov_frame, textvariable=self.grp_cover_var).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        cover_entry = ttk.Entry(cov_frame, textvariable=self.grp_cover_var)
         def choose_grp_cov():
             init_dir = self._get_smart_dir(self.grp_cover_var.get(), is_file=True)
             res = filedialog.askopenfilename(initialdir=init_dir, filetypes=[("Images", "*.jpg *.jpeg *.png")])
             if res: self.grp_cover_var.set(res)
         ttk.Button(cov_frame, text="📁", width=3, command=choose_grp_cov).pack(side=tk.RIGHT)
+        cover_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         ttk.Separator(self.grp_tab_mass, orient=tk.HORIZONTAL).pack(
             fill=tk.X, pady=(2, 5)
         )
-        ttk.Label(
+        mass_hint = ttk.Label(
             self.grp_tab_mass,
             text="Куда применить теги выбранного элемента:",
-        ).pack(anchor=tk.W, pady=(0, 3))
+        )
+        mass_hint.pack(anchor=tk.W, pady=(0, 3))
 
         btn_grid = ttk.Frame(self.grp_tab_mass)
         btn_grid.pack(fill=tk.X, pady=2)
@@ -32237,6 +33887,82 @@ class TTSApp:
 
         self.btn_apply_to_all = ttk.Button(btn_grid, text="🔄 Ко всем элементам", command=lambda: self.apply_tags_mass("all"))
         self.btn_apply_to_all.grid(row=1, column=1, sticky="ew", padx=1, pady=1)
+
+        def layout_export_group_controls(_event=None):
+            """Переносит поля по фактической ширине редактора, включая sash."""
+            width = self.grp_basic_content.winfo_width()
+            if width > 1:
+                self.lbl_subfolder_hint.configure(wraplength=max(120, width))
+                stacked_flags = width < (
+                    self.chk_merge.winfo_reqwidth()
+                    + self.chk_subfolder.winfo_reqwidth() + 6
+                )
+                self.chk_subfolder.grid_configure(
+                    row=1 if stacked_flags else 0,
+                    column=0 if stacked_flags else 1,
+                    padx=(0 if stacked_flags else 6, 0),
+                )
+                pause_width = pauses_title.winfo_reqwidth() + 6 + sum(
+                    label.winfo_reqwidth() + entry.winfo_reqwidth() + 4
+                    + (8 if index else 0)
+                    for index, (label, entry) in enumerate(pause_fields)
+                )
+                stacked_pauses = width < pause_width
+                for index, (label, entry) in enumerate(pause_fields):
+                    label.grid_configure(
+                        row=index if stacked_pauses else 0,
+                        column=1 if stacked_pauses else index * 2 + 1,
+                        padx=(0 if stacked_pauses or not index else 8, 4),
+                    )
+                    entry.grid_configure(
+                        row=index if stacked_pauses else 0,
+                        column=2 if stacked_pauses else index * 2 + 2,
+                    )
+
+            width = tag_grid.winfo_width()
+            if width > 1:
+                minimum_entry = max(80, tag_fields[0][1].winfo_reqwidth() // 2)
+                label_width = sum(
+                    max(label.winfo_reqwidth() for label, _entry, _row, col in tag_fields if col == column)
+                    for column in (0, 2)
+                )
+                stacked_tags = width < label_width + 2 * minimum_entry + 28
+                tag_grid.columnconfigure(3, weight=0 if stacked_tags else 1)
+                for label, entry, row, column in tag_fields:
+                    label.grid_configure(
+                        row=row + 3 if stacked_tags and column else row,
+                        column=0 if stacked_tags else column,
+                    )
+                    entry.grid_configure(
+                        row=row + 3 if stacked_tags and column else row,
+                        column=1 if stacked_tags else column + 1,
+                    )
+
+            width = btn_grid.winfo_width()
+            if width > 1:
+                mass_buttons = (
+                    self.btn_apply_to_group_files, self.btn_apply_to_parent,
+                    self.btn_apply_to_selected, self.btn_apply_to_all,
+                )
+                stacked_mass = width < (
+                    max(button.winfo_reqwidth() for button in mass_buttons[::2])
+                    + max(button.winfo_reqwidth() for button in mass_buttons[1::2]) + 4
+                )
+                btn_grid.columnconfigure(1, weight=0 if stacked_mass else 1)
+                for index, button in enumerate(mass_buttons):
+                    button.grid_configure(
+                        row=index if stacked_mass else index // 2,
+                        column=0 if stacked_mass else index % 2,
+                    )
+                self.btn_mass_apply_basic.configure(
+                    text=("⚙️ Настройки всех групп…" if stacked_mass else
+                          "⚙️ Применить настройки ко всем группам...")
+                )
+                mass_hint.configure(wraplength=max(120, width))
+
+        for container in (self.grp_basic_content, tag_grid, btn_grid):
+            container.bind("<Configure>", layout_export_group_controls, add="+")
+        self.root.after_idle(layout_export_group_controls)
 
         self.current_selected_export_item = None
         self._disable_export_settings()
@@ -32570,7 +34296,8 @@ class TTSApp:
             dialog.title(f"Набор выходов — {source_book_name}")
             intro_text = (
                 "«Отдельные файлы» — по одному на TXT; «Один файл» — по "
-                "виртуальной группе, а без плана — по всему выбранному "
+                "виртуальной группе, а без плана — по физическим подпапкам "
+                "(если их сохранение включено) или по всему выбранному "
                 "набору TXT. Можно добавить MP3 дважды: по главам и по "
                 "группам, задав разные папки или шаблоны имён. Одна цель "
                 "использует общую папку аудио; несколько — подпапки форматов "
@@ -32880,26 +34607,7 @@ class TTSApp:
 
         rows.bind("<Configure>", _sync_target_rows, add="+")
         rows_canvas.bind("<Configure>", _sync_target_rows, add="+")
-
-        def _target_rows_wheel(event):
-            try:
-                delta = getattr(event, "delta", 0)
-                if delta:
-                    rows_canvas.yview_scroll(
-                        -1 * int(delta / 120 or (-1 if delta < 0 else 1)),
-                        "units",
-                    )
-                elif getattr(event, "num", None) == 4:
-                    rows_canvas.yview_scroll(-3, "units")
-                elif getattr(event, "num", None) == 5:
-                    rows_canvas.yview_scroll(3, "units")
-            except (AttributeError, tk.TclError, TypeError, ValueError):
-                pass
-
-        for wheel_widget in (rows_canvas, rows):
-            wheel_widget.bind("<MouseWheel>", _target_rows_wheel, add="+")
-            wheel_widget.bind("<Button-4>", _target_rows_wheel, add="+")
-            wheel_widget.bind("<Button-5>", _target_rows_wheel, add="+")
+        self._bind_dialog_canvas_mousewheel(dialog, rows_canvas, rows)
 
         def _place_target_row(row_control, index):
             """Размещает одну логическую цель и необязательную строку сведений M4B."""
@@ -32986,7 +34694,8 @@ class TTSApp:
             assembly = row_control["assembly"].get()
             if source_context and fmt == "m4b":
                 text = (
-                    "Пусто — имя виртуальной группы, а без плана — шаблон плана книги. "
+                    "Пусто — имя виртуальной или физической группы, а без групп — "
+                    "шаблон плана книги. "
                     "Заполнено — отдельное имя результата этой цели. При разбиении "
                     "на несколько томов добавляется «Часть N», если шаблон их не различает. "
                     "Поля: {book}, {name}, {part}, {group_index}, {range}, {filename}."
@@ -32998,7 +34707,7 @@ class TTSApp:
                 )
             elif source_context:
                 if assembly == OUTPUT_TARGET_ASSEMBLY_LABELS["merge"]:
-                    fallback = "имя виртуальной группы, а без плана — имя книги"
+                    fallback = "имя виртуальной или физической группы, а без групп — имя книги"
                 else:
                     fallback = "имя TXT"
                 text = (
@@ -33345,7 +35054,7 @@ class TTSApp:
             )
             profile_combo = ttk.Combobox(
                 rows, textvariable=profile_var, values=choices,
-                state="readonly", width=24,
+                state="readonly", width=29,
             )
             assembly_combo = ttk.Combobox(
                 rows,
@@ -34664,25 +36373,7 @@ class TTSApp:
 
         body.bind("<Configure>", sync_body, add="+")
         body_canvas.bind("<Configure>", sync_body, add="+")
-
-        def wheel(event):
-            try:
-                delta = getattr(event, "delta", 0)
-                if delta:
-                    body_canvas.yview_scroll(
-                        -int(delta / 120 or (-1 if delta < 0 else 1)), "units"
-                    )
-                elif getattr(event, "num", None) == 4:
-                    body_canvas.yview_scroll(-3, "units")
-                elif getattr(event, "num", None) == 5:
-                    body_canvas.yview_scroll(3, "units")
-            except (AttributeError, tk.TclError, TypeError, ValueError):
-                pass
-
-        for widget in (body_canvas, body):
-            widget.bind("<MouseWheel>", wheel, add="+")
-            widget.bind("<Button-4>", wheel, add="+")
-            widget.bind("<Button-5>", wheel, add="+")
+        self._bind_dialog_canvas_mousewheel(dialog, body_canvas, body)
 
         def numeric_current(attr, fallback, converter=float):
             """Читает частично отредактированное значение Tk, не прерывая создание окна."""
@@ -34707,7 +36398,13 @@ class TTSApp:
             "delay": tk.DoubleVar(value=numeric_current("exp_delay_var", 300)),
             "decay": tk.DoubleVar(value=numeric_current("exp_decay_var", 0.3)),
             "m4b_template": tk.StringVar(value=str(current("export_m4b_template_var", "") or "")),
-            "m4b_hours": tk.StringVar(value=str(current("export_m4b_hours_var", DEFAULT_M4B_MAX_DURATION_HOURS) or "")),
+            "m4b_hours": tk.StringVar(
+                value=str(
+                    current("export_m4b_hours_var", DEFAULT_M4B_MAX_DURATION_HOURS)
+                    if current("export_m4b_hours_var", DEFAULT_M4B_MAX_DURATION_HOURS) not in (None, "")
+                    else DEFAULT_M4B_MAX_DURATION_HOURS
+                )
+            ),
             "m4b_chapters": tk.StringVar(value=str(current("export_m4b_chapters_var", 0) or "0")),
             "m4b_bitrate": tk.StringVar(value=str(current("export_m4b_bitrate_var", "64k") or "64k").lower()),
         }
@@ -35782,7 +37479,13 @@ class TTSApp:
         dialog.bind("<Escape>", lambda _event: dialog.destroy())
 
         # Показываем окно после завершения настройки и центрирования.
-        self._center_popup(dialog, 480, 370)
+        dialog.update_idletasks()
+        self._center_popup(
+            dialog,
+            max(480, dialog.winfo_reqwidth() + 20),
+            max(370, dialog.winfo_reqheight() + 24),
+            fit_screen=True,
+        )
 
     def apply_tags_mass(self, scope="group_files"):
         if getattr(self, "_export_running", False) or getattr(self, "_export_lock", False):
@@ -36312,7 +38015,13 @@ class TTSApp:
         dialog.protocol("WM_DELETE_WINDOW", lambda: finish(None))
         dialog.bind("<Escape>", lambda _event: finish(None))
         dialog.bind("<Return>", lambda _event: apply_choice())
-        self._center_popup(dialog, 580, 255, fit_screen=True)
+        dialog.update_idletasks()
+        self._center_popup(
+            dialog,
+            max(580, dialog.winfo_reqwidth() + 20),
+            max(255, dialog.winfo_reqheight() + 16),
+            fit_screen=True,
+        )
         try:
             (current_radio if selected_group is not None else root_radio).focus_set()
         except (AttributeError, tk.TclError):
@@ -38991,7 +40700,7 @@ class TTSApp:
                 sp, pt, ec, ed, ey = 1.0, 1.0, False, 300, 0.3
             if not all(math.isfinite(value) for value in (sp, pt, ey)):
                 raise ValueError("эффекты должны быть конечными числами")
-        except (TypeError, ValueError, OverflowError) as exc:
+        except (TypeError, ValueError, OverflowError, tk.TclError) as exc:
             if has_target_set and not tags_only:
                 # Строки целей содержат собственные эффекты. Оставляем компактный
                 # резервный вариант нейтральным, если эти необязательные поля редактируются
@@ -39131,7 +40840,7 @@ class TTSApp:
                     raise ValueError("число глав не может быть отрицательным")
                 m4b_max_duration_seconds = raw_m4b_hours * 3600
                 m4b_max_chapters = raw_m4b_chapters
-            except (TypeError, ValueError, OverflowError) as exc:
+            except (TypeError, ValueError, OverflowError, tk.TclError) as exc:
                 if has_target_set:
                     # Явные строки целей уже содержат собственные лимиты и
                     # снимки шаблонов. Частично отредактированная компактная строка M4B не должна
@@ -39222,10 +40931,10 @@ class TTSApp:
                         m4b_max_chapters=m4b_max_chapters,
                     ),
                 )
-            except (TypeError, ValueError, OverflowError) as exc:
+            except (TypeError, ValueError, OverflowError, tk.TclError) as exc:
                 self._show_error(
-                    "Некорректные параметры вывода",
-                    f"Проверьте быстрые параметры сборки:\n\n{exc}",
+                    "Некорректные параметры эффектов",
+                    f"Не удалось прочитать параметры эффектов экспорта: {exc}",
                 )
                 return
         # И явно настроенный набор, и временная быстрая цель проходят через
@@ -39920,6 +41629,7 @@ class TTSApp:
                 view, highlightthickness=0, bd=0,
                 background=background or self.root.cget("background"),
             )
+            self._register_scrollable_canvas(canvas)
             scrollbar = ttk.Scrollbar(view, orient=tk.VERTICAL, command=canvas.yview)
             surface = ttk.Frame(canvas)
             surface.columnconfigure(0, weight=1)
@@ -40037,10 +41747,13 @@ class TTSApp:
                 if res: var.set(res)
             ttk.Button(f, text="📁", width=3, command=cmd).pack(side=tk.RIGHT, padx=2)
 
-        def add_check(parent, label, key, row):
-            var = tk.BooleanVar(value=self.config.get(key, False))
-            self.settings_vars[key] = var
-            ttk.Checkbutton(parent, text=label, variable=var).grid(row=row, column=0, columnspan=2, sticky=tk.W, pady=2, padx=5)
+        def add_check(parent, label, key, row, command=None):
+            # Общие настройки нескольких окон используют одну переменную Tk.
+            var = self.settings_vars.get(key)
+            if var is None:
+                var = tk.BooleanVar(value=self.config.get(key, False))
+                self.settings_vars[key] = var
+            ttk.Checkbutton(parent, text=label, variable=var, command=command).grid(row=row, column=0, columnspan=2, sticky=tk.W, pady=2, padx=5)
 
         # 1. Раздел API
         tab_api.columnconfigure(1, weight=1)
@@ -40233,6 +41946,7 @@ class TTSApp:
             "Включать подпапки как дерево в «Синтезе из папки»",
             "include_subdirs",
             3,
+            command=self._toggle_source_tree_mode,
         )
         add_check(
             tab_folders,
@@ -40333,10 +42047,50 @@ class TTSApp:
         self.lbl_cache_commit_hint.grid(
             row=11, column=0, columnspan=2, sticky=tk.EW, padx=5, pady=(6, 2)
         )
+        self.settings_vars["cache_publication_journal"] = tk.BooleanVar(
+            value=_config_bool(
+                self.config.get("cache_publication_journal", True), default=True
+            )
+        )
+        ttk.Checkbutton(
+            tab_cache,
+            text="Восстанавливать новые фрагменты SQLite после сбоя",
+            variable=self.settings_vars["cache_publication_journal"],
+        ).grid(row=12, column=0, columnspan=2, sticky=tk.W, padx=5, pady=(8, 2))
+        self.lbl_cache_publication_journal_note = self._register_palette_widget(
+            ttk.Label(
+                tab_cache,
+                text=(
+                    "Настройка действует на новые фрагменты при синтезе с SQLite и "
+                    "применяется к заданиям, запущенным после сохранения. Старые "
+                    "незавершённые записи восстанавливаются в любом режиме; "
+                    "обслуживание и перекодирование кэша не зависят от флажка."
+                ),
+                justify=tk.LEFT,
+                wraplength=600,
+            ),
+            "muted",
+        )
+        self.lbl_cache_publication_journal_note.grid(
+            row=13, column=0, columnspan=2, sticky=tk.EW, padx=5, pady=(2, 2)
+        )
+        self.lbl_cache_publication_journal_hint = self._register_palette_widget(
+            ttk.Label(tab_cache, text="", justify=tk.LEFT, wraplength=600),
+            "warning",
+        )
+        self.lbl_cache_publication_journal_hint.grid(
+            row=14, column=0, columnspan=2, sticky=tk.EW, padx=5, pady=(2, 2)
+        )
 
         def resize_cache_hint(event):
             self.lbl_cache_policy_hint.configure(wraplength=max(180, event.width - 30))
             self.lbl_cache_commit_hint.configure(wraplength=max(180, event.width - 30))
+            self.lbl_cache_publication_journal_note.configure(
+                wraplength=max(180, event.width - 30)
+            )
+            self.lbl_cache_publication_journal_hint.configure(
+                wraplength=max(180, event.width - 30)
+            )
 
         tab_cache.bind("<Configure>", resize_cache_hint, add="+")
         for key in (
@@ -40344,7 +42098,12 @@ class TTSApp:
             "cache_max_entries", "cache_ttl_hours",
         ):
             self.settings_vars[key].trace_add("write", self._refresh_cache_policy_hint)
+        for key in ("use_cache", "cache_publication_journal"):
+            self.settings_vars[key].trace_add(
+                "write", self._refresh_cache_publication_journal_hint
+            )
         self._refresh_cache_policy_hint()
+        self._refresh_cache_publication_journal_hint()
 
         # 5. Нормализация. Полный редактор остаётся в песочнице, а здесь всегда
         # виден именно сохранённый глобальный снимок, а не локальные пробы.
@@ -40778,9 +42537,18 @@ class TTSApp:
         ttk.Label(lbl_frame, text="Шрифт:").pack(side=tk.RIGHT, padx=5)
         font_cb.bind("<<ComboboxSelected>>", lambda e: self.root.after(10, self.update_fonts))
 
-        # 3. В самом конце пакуем текстовое поле, чтобы оно сжималось/растягивалось
-        self.txt_glossary = tk.Text(frame, wrap=tk.WORD, font=("Courier", self.font_size_var.get()), undo=True, maxundo=50)
-        self.txt_glossary.pack(side=tk.TOP, fill=tk.BOTH, expand=True, pady=5)
+        # 3. В самом конце пакуем текстовое поле с вертикальной полосой прокрутки
+        glossary_text_frame = ttk.Frame(frame)
+        glossary_text_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True, pady=5)
+        glossary_text_frame.columnconfigure(0, weight=1)
+        glossary_text_frame.rowconfigure(0, weight=1)
+        self.txt_glossary = tk.Text(glossary_text_frame, wrap=tk.WORD, font=("Courier", self.font_size_var.get()), undo=True, maxundo=50)
+        glossary_text_scroll = ttk.Scrollbar(
+            glossary_text_frame, orient=tk.VERTICAL, command=self.txt_glossary.yview
+        )
+        self.txt_glossary.configure(yscrollcommand=glossary_text_scroll.set)
+        self.txt_glossary.grid(row=0, column=0, sticky="nsew")
+        glossary_text_scroll.grid(row=0, column=1, sticky="ns")
         self.txt_glossary.bind("<<Modified>>", self._on_glossary_modified)
         self.txt_glossary.edit_modified(False)
 
@@ -41936,7 +43704,7 @@ class TTSApp:
             width=3,
             command=choose_dictionary_path,
         ).grid(row=0, column=1, padx=(4, 0))
-        ttk.Label(
+        norm_dict_note = ttk.Label(
             advanced_tab,
             text=(
                 "Локальный путь применяется глобально, но не включается в "
@@ -41944,7 +43712,9 @@ class TTSApp:
             ),
             wraplength=360,
             foreground=self.get_status_color("muted"),
-        ).grid(row=8, column=0, columnspan=2, sticky=tk.W, pady=(8, 0))
+        )
+        norm_dict_note.grid(row=8, column=0, columnspan=2, sticky=tk.W, pady=(8, 0))
+        self._register_palette_widget(norm_dict_note, "muted")
 
         for variable in (
             self.normalizer_ignore_start_var,
@@ -43592,26 +45362,7 @@ class TTSApp:
 
         editor.bind("<Configure>", _sync_profile_editor_scrollregion, add="+")
         editor_view.bind("<Configure>", _sync_profile_editor_scrollregion, add="+")
-
-        def _profile_editor_wheel(event):
-            try:
-                delta = getattr(event, "delta", 0)
-                if delta:
-                    editor_view.yview_scroll(
-                        -1 * int(delta / 120 or (-1 if delta < 0 else 1)),
-                        "units",
-                    )
-                elif getattr(event, "num", None) == 4:
-                    editor_view.yview_scroll(-3, "units")
-                elif getattr(event, "num", None) == 5:
-                    editor_view.yview_scroll(3, "units")
-            except (AttributeError, tk.TclError, TypeError, ValueError):
-                pass
-
-        for wheel_widget in (editor_view, editor):
-            wheel_widget.bind("<MouseWheel>", _profile_editor_wheel, add="+")
-            wheel_widget.bind("<Button-4>", _profile_editor_wheel, add="+")
-            wheel_widget.bind("<Button-5>", _profile_editor_wheel, add="+")
+        self._bind_dialog_canvas_mousewheel(dialog, editor_view, editor)
         pane.add(list_frame, weight=2)
         pane.add(editor_container, weight=3)
 
@@ -44426,20 +46177,17 @@ class TTSApp:
         default_buttons.grid(
             row=2, column=0, columnspan=2, sticky=tk.W, pady=(5, 0)
         )
-        close_buttons = ttk.Frame(footer)
-        close_buttons.grid(
-            row=3, column=0, columnspan=2, sticky=tk.E, pady=(5, 0)
-        )
-
-        # Файловые операции находятся в фиксированном нижнем колонтитуле, а не в
-        # прокручиваемой панели параметров. Это позволяет открыть импорт/экспорт
-        # профиля/библиотеки без изменения размера или прокрутки диалога, даже
-        # на небольшом экране или при более высоких системных элементах Tk 9.
+        # Файловые операции размещаются в фиксированном нижнем колонтитуле над
+        # строкой закрытия окна («Отмена» / «Сохранить и закрыть»).
         file_actions = ttk.LabelFrame(
             footer, text="Файлы профилей", padding=4
         )
         file_actions.grid(
-            row=4, column=0, columnspan=2, sticky=tk.EW, pady=(5, 0)
+            row=3, column=0, columnspan=2, sticky=tk.EW, pady=(5, 0)
+        )
+        close_buttons = ttk.Frame(footer)
+        close_buttons.grid(
+            row=4, column=0, columnspan=2, sticky=tk.E, pady=(6, 0)
         )
         for column in range(3):
             file_actions.columnconfigure(column, weight=1)
@@ -44866,7 +46614,7 @@ class TTSApp:
         )
         self.cache_sort_combo.pack(side=tk.LEFT, padx=5)
         self.cache_sort_var.trace_add("write", self._schedule_cache_filter)
-        ttk.Label(sort_frame, text="Поиск: исходный и подготовленный текст").pack(side=tk.RIGHT)
+        ttk.Label(sort_frame, text="Поиск: исходный текст, подготовленный текст и хэш").pack(side=tk.RIGHT)
 
         pages = ttk.Frame(frame)
         pages.pack(fill=tk.X, pady=(0, 5))
@@ -45031,7 +46779,13 @@ class TTSApp:
 
         body_host = ttk.Frame(top)
         body_host.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
-        body_canvas = tk.Canvas(body_host, highlightthickness=0, borderwidth=0)
+        body_canvas = tk.Canvas(
+            body_host,
+            highlightthickness=0,
+            borderwidth=0,
+            background=ttk.Style(top).lookup("TFrame", "background")
+            or top.cget("background"),
+        )
         body_scrollbar = ttk.Scrollbar(
             body_host, orient=tk.VERTICAL, command=body_canvas.yview
         )
@@ -45048,6 +46802,7 @@ class TTSApp:
             "<Configure>",
             lambda event: body_canvas.itemconfigure(body_window, width=event.width),
         )
+        self._bind_dialog_canvas_mousewheel(top, body_canvas, body)
 
         ttk.Label(body, text="Исходный текст:").pack(
             anchor=tk.W, padx=10, pady=(10, 0)
@@ -45300,6 +47055,8 @@ class TTSApp:
 
     def _begin_cache_operation(self, operation, *, title=None, message=None):
         """Атомарно резервирует операцию; при конфликте показывает причину."""
+        if getattr(self, "_is_closing", False):
+            return None
         current = getattr(self, "_cache_operation", None)
         if current is not None:
             self._show_info(
@@ -45854,11 +47611,11 @@ class TTSApp:
         )
         if not selected:
             return None
-        destination = Path(selected).expanduser().with_suffix(".zip").resolve()
-        if destination.is_relative_to(Path(cache_dir).resolve()):
-            self._show_error("Некорректный путь", "ZIP-архив нельзя сохранять внутрь самой папки кэша.")
+        try:
+            return _zip_destination(selected, outside=cache_dir)
+        except (ValueError, OSError, RuntimeError) as exc:
+            self._show_error("Некорректный путь", str(exc))
             return None
-        return destination
 
     def _begin_confirmed_cache_mutation(self, operation, title, message, cache_dir, progress_message):
         """Резервирует операцию до модального подтверждения и выбора пути ZIP."""
@@ -46353,6 +48110,8 @@ class TTSApp:
 
     def _schedule_cache_filter(self, *_args, preserve_position=False):
         """Объединяет изменения поиска и размера в одну загрузку таблицы."""
+        if getattr(self, "_is_closing", False):
+            return
         self._cache_resize_anchor = None
         if (preserve_position and getattr(self, "_cache_ui_loaded", False)
                 and getattr(self, "_cache_ui_directory", None)
@@ -46373,6 +48132,8 @@ class TTSApp:
 
     def filter_cache(self):
         self._cache_ui_filter_after_id = None
+        if getattr(self, "_is_closing", False):
+            return
         anchor_key = getattr(self, "_cache_resize_anchor", None)
         self._cache_resize_anchor = None
         if (not getattr(self, "_cache_ui_loaded", False)
@@ -46778,15 +48539,25 @@ class TTSApp:
 
         cancel_event = threading.Event()
         self._cache_transcode_cancel = cancel_event
+        transcode_max_workers = int(
+            self.config.get("max_parallel_encodes", 0) or 0
+        ) or None
+
+        progress_label = None
+        progressbar = None
+        cancel_button = None
 
         def request_transcode_cancel():
             if cancel_event.is_set():
                 return
             cancel_event.set()
+            if cancel_button is not None:
+                try:
+                    if cancel_button.winfo_exists():
+                        cancel_button.configure(state=tk.DISABLED, text="Остановка...")
+                except tk.TclError:
+                    pass
 
-        progress_label = None
-        progressbar = None
-        cancel_button = None
         try:
             labels = popup.winfo_children()
             if labels:
@@ -46805,7 +48576,13 @@ class TTSApp:
                 command=request_transcode_cancel,
             )
             cancel_button.pack(pady=(0, 10))
-            self._center_popup(popup, 470, 140)
+            popup.update_idletasks()
+            try:
+                popup_w = max(470, int(popup.winfo_reqwidth()) + 24)
+                popup_h = max(150, int(popup.winfo_reqheight()) + 16)
+            except (AttributeError, tk.TclError, TypeError, ValueError):
+                popup_w, popup_h = 470, 150
+            self._center_popup(popup, popup_w, popup_h, fit_screen=True)
         except tk.TclError:
             pass
         # Красная кнопка окна означает ту же штатную остановку, а не скрывает
@@ -46816,18 +48593,21 @@ class TTSApp:
             converted = stats.get("converted", 0)
             already_opus = stats.get("already_opus", 0)
             failed = stats.get("failed", 0)
-            if progress_label is not None:
-                progress_label.configure(
-                    text=(
-                        f"Проверено {done:,} из {total:,}\n"
-                        f"Перекодировано: {converted:,}; уже Opus: "
-                        f"{already_opus:,}; ошибок: {failed:,}"
-                    ).replace(",", " ")
-                )
-            if progressbar is not None:
-                progressbar.configure(maximum=max(1, total), value=done)
-            if cancel_button is not None and cancel_event.is_set():
-                cancel_button.configure(state=tk.DISABLED, text="Остановка...")
+            try:
+                if progress_label is not None and progress_label.winfo_exists():
+                    progress_label.configure(
+                        text=(
+                            f"Проверено {done:,} из {total:,}\n"
+                            f"Перекодировано: {converted:,}; уже Opus: "
+                            f"{already_opus:,}; ошибок: {failed:,}"
+                        ).replace(",", " ")
+                    )
+                if progressbar is not None and progressbar.winfo_exists():
+                    progressbar.configure(maximum=max(1, total), value=done)
+                if cancel_button is not None and cancel_event.is_set() and cancel_button.winfo_exists():
+                    cancel_button.configure(state=tk.DISABLED, text="Остановка...")
+            except tk.TclError:
+                pass
 
         def run_transcode():
             stats = {}
@@ -46840,7 +48620,7 @@ class TTSApp:
                     try:
                         stats = transcode_sqlite_cache_entries_to_opus(
                             cache_dir, index, cancel_event=cancel_event,
-                            max_workers=int(self.config.get("max_parallel_encodes", 0) or 0) or None,
+                            max_workers=transcode_max_workers,
                             progress_callback=lambda done, total, current: self._post_to_ui(update_progress, done, total, dict(current)),
                         )
                         for retired in index.collect_retired_audio():
@@ -46884,15 +48664,18 @@ class TTSApp:
                     # JSON публикуем лишь один раз при завершении/штатной отмене,
                     # иначе индекс на сотни МБ станет узким местом дисковой подсистемы.
                     if progress_label is not None:
-                        self._post_to_ui(
-                            progress_label.configure,
-                            text="Сохранение обновлённого индекса кэша...",
-                        )
+                        def _set_saving():
+                            try:
+                                if progress_label.winfo_exists():
+                                    progress_label.configure(
+                                        text="Сохранение обновлённого индекса кэша..."
+                                    )
+                            except tk.TclError:
+                                pass
+                        self._post_to_ui(_set_saving)
                     write_cache_index_atomic(cache_dir, current_cache)
 
-                max_workers = int(
-                    self.config.get("max_parallel_encodes", 0) or 0
-                ) or None
+                max_workers = transcode_max_workers
 
                 stats = transcode_cache_entries_to_opus(
                     cache_dir,
@@ -47060,7 +48843,13 @@ class TTSApp:
         dialog.protocol("WM_DELETE_WINDOW", lambda: finish(None))
         dialog.bind("<Escape>", lambda _event: finish(None))
         dialog.grab_set()
-        self._center_popup(dialog, 620, 360, fit_screen=True)
+        dialog.update_idletasks()
+        self._center_popup(
+            dialog,
+            max(620, dialog.winfo_reqwidth() + 20),
+            max(360, dialog.winfo_reqheight() + 20),
+            fit_screen=True,
+        )
         self.root.wait_window(dialog)
         return result["value"]
 
@@ -47480,10 +49269,11 @@ class TTSApp:
             if not out_zip:
                 self._end_cache_operation("archive")
                 return
-            out_zip = str(Path(out_zip).with_suffix(".zip").resolve())
-            if Path(out_zip).is_relative_to(cache_dir):
+            try:
+                out_zip = _zip_destination(out_zip, outside=cache_dir)
+            except (ValueError, OSError, RuntimeError) as exc:
                 self._end_cache_operation("archive")
-                self._show_error("Некорректный путь", "ZIP-архив нельзя сохранять внутрь самой папки кэша.")
+                self._show_error("Некорректный путь", str(exc))
                 return
             popup = self._create_wait_popup(
                 "Архивация", "Создание ZIP-архива кэша...\nПожалуйста, подождите.",
@@ -47588,16 +49378,19 @@ class TTSApp:
 
         self.help_text_widget.config(yscrollcommand=scrollbar.set)
         scrollbar.config(command=self.help_text_widget.yview)
-        help_text = r"""Silero TTS Studio v1.6.3
-
+        help_text = f"Silero TTS Studio v{APP_PUBLIC_VERSION}\n" + r"""
 Silero TTS Studio озвучивает текст через Silero, собирает аудиокниги, объединяет и конвертирует аудиофайлы. Полученную речь можно повторно использовать из кэша.
 
 🚀 1. Быстрый старт
-1. Перейдите на вкладку "Настройки" -> "API" и введите API Token для создания новых речевых фрагментов. Параметр Steps можно оставить выключенным.
-2. На вкладке "Импорт книг" добавьте одну или несколько книг (EPUB, FB2, DOCX, TXT), при необходимости измените их порядок и нажмите "Извлечь и нарезать". Если включён режим одного TXT на книгу, кнопка называется "Извлечь в TXT". Результаты сохраняются в выбранную папку (по умолчанию input_texts).
-3. Перейдите на вкладку "Синтез из папки". В "🧩 Выходах для книги…" можно выбрать несколько форматов и сохранять отдельные главы или склеивать группы. Параметры очереди, подпапок и разбиения M4B находятся в "⚙ Настройках синтеза…". Для запуска всей очереди нажмите "▶ Старт (Все)".
+В узком окне первые четыре вкладки подписаны «Из папки», «Прямой», «Импорт» и «Сборка».
+
+1. Перейдите на вкладку «Настройки» → «API» и введите API Token для создания новых речевых фрагментов. Параметр Steps можно оставить выключенным.
+2. На вкладке «Импорт книг» добавьте одну или несколько книг (EPUB, FB2, DOCX, TXT), при необходимости измените их порядок и нажмите «⚡ Извлечь и нарезать». Если включён режим одного TXT на книгу, кнопка называется «⚡ Извлечь в TXT». Результаты сохраняются в выбранную папку (по умолчанию input_texts).
+3. Перейдите на вкладку «Синтез из папки». В «🧩 Выходы для книги…» можно выбрать несколько форматов и сохранять отдельные главы или склеивать группы. Параметры очереди, подпапок и разбиения M4B находятся в «⚙ Настройки синтеза…». Для запуска всей очереди нажмите «▶ Старт (Все)».
 4. Готовые аудиофайлы появятся в папке аудио из настроек (по умолчанию output_audio). Для отдельных целей можно назначить свои папки.
-5. Флажок "Автопрокрутка" рядом с кнопкой "📍 К текущему файлу" можно переключать во время работы; сама кнопка сразу возвращает к активному файлу.
+5. Флажок «Автопрокрутка» рядом с кнопкой «📍 К текущему файлу» можно переключать во время работы; сама кнопка сразу возвращает к активному файлу.
+
+Окно «⚙ Настройки синтеза…» сохраняет изменения после «Применить»; «Отмена» их отбрасывает. Общие папки задаются в «Настройки → Папки». Флажок «Включать подпапки как дерево в «Синтезе из папки»» в этом разделе сразу сохраняет выбор и обновляет очередь; окно «⚙ Настройки синтеза…» («Включать подпапки как дерево») показывает то же значение. Если в ручные группы входят TXT из подпапок, перед отключением подпапок нужно сбросить разбиение.
 
 Число запросов и окно времени в «Настройки → API» задают локальное ограничение частоты, общее для прямого и пакетного синтеза. При быстрых ответах сервера приложение может чаще ждать освобождения этого окна; сама настроенная частота от скорости ответа не меняется.
 
@@ -47642,11 +49435,12 @@ API Token нужен для создания новых речевых фраг�
 • Пауза в начале / конце файла добавляет тишину по краям каждого TXT. При прямом синтезе она относится ко всему введённому тексту. При склейке TXT паузы на стыках складываются, а после последней главы остаётся её концевая пауза. В M4B эти паузы входят в длительности соответствующих глав.
 • Между предложениями: базовая пауза между обычными предложениями внутри абзаца.
 • Между абзацами: пауза при переходе на новую строку текста.
-• Перед диалогом / мыслью в кавычках: увеличивает паузу перед абзацем, который начинается с тире (—) или открывающей одинарной/двойной кавычки. Отдельная строка «Мысль персонажа» получает тот же ритм, что и реплика.
+• Перед репликой/мыслью (мс): увеличивает паузу перед абзацем, который начинается с тире (—) или открывающей одинарной/двойной кавычки. Отдельная строка «Мысль персонажа» получает тот же ритм, что и реплика.
 • После двоеточия: увеличивает паузу перед следующим абзацем, если предыдущий заканчивается двоеточием (:), в том числе перед закрывающей кавычкой или скобкой.
 • Если на одной границе подходят несколько правил пауз, программа выбирает наибольшую паузу. В режиме больших блоков ритм внутри блока определяет модель, а заданные паузы сохраняются на разделителях и границах блоков.
-• Символы-разделители (☆☆☆, ***, ###, ---): Добавьте свой разделитель и задайте для него длительность тишины. Он срабатывает только на отдельной строке; пробелы вокруг допустимы. Несколько разделителей подряд добавляют несколько пауз.
-• Минус перед числом: Записи -5, - 5 и −5 сохраняют знак числа; тире в начале реплики распознаётся отдельно.
+• Символы-разделители (☆☆☆, ***, ###, ---): добавьте свой разделитель и задайте для него длительность тишины. Он срабатывает только на отдельной строке; пробелы вокруг допустимы. Несколько разделителей подряд добавляют несколько пауз.
+• Если удалить все строки разделителей и сохранить настройки, список останется пустым после перезапуска. В многострочном списке запятые внутри разделителя сохраняются.
+• Минус перед числом: записи -5, - 5 и −5 сохраняют знак числа; тире в начале реплики распознаётся отдельно.
 
 ⚙️ 5. Подготовка текста
 В зависимости от включённых этапов подготовки программа раскрывает числа и даты, учитывает правила глоссария и сохраняет ручные ударения. Разбиение на фрагменты определяется выбранным режимом синтеза. Начальный BOM в UTF-8-файле удаляется автоматически. Переводы строк LF, CRLF и CR распознаются одинаково, включая строки-разделители во вставленном тексте. Самостоятельные фрагменты без поддерживаемых букв пропускаются и отмечаются в журнале с исходным и нормализованным текстом; неподдерживаемые символы внутри смешанной фразы сохраняются.
@@ -47654,12 +49448,12 @@ API Token нужен для создания новых речевых фраг�
 🧪 5.1. Песочница и профили нормализатора
 На вкладке «Нормализатор» можно проверить подготовку текста с выбранными здесь этапами без обращения к API:
 
-• Введите пример слева. Подготовленный результат появится справа.
+• Введите пример в верхнем поле. Подготовленный результат появится ниже; справа находятся настройки («Этапы» и «Расширенные»).
 • Предпросмотр рассчитывает один вариант за раз. Если изменить текст или настройки во время расчёта, следующим будет проверен только последний вариант. Устаревший результат не подставляется в поле и не сохраняется как актуальный.
 • Профили TTS/Safe и пользовательские профили задают наборы правил. Пользовательский профиль можно добавить, изменить, удалить, импортировать или экспортировать.
 • Используется ru-normalizr 1.3.0. Этапы «Исправлять пунктуацию» и «Математические выражения» включены в TTS и выключены в Safe. «Гласные при чтении букв» влияет на инициалы и буквенные сокращения. При импорте прежнего профиля новые этапы получают значения его режима, остальные параметры сохраняются. Изменение итогового текста может потребовать нового синтеза; совпадающие записи кэша используются повторно.
 • В формулах $…$ разделяйте операторы пробелами: $2 + 3 = 5$. Слитное $2+3=5$ ru-normalizr 1.3.0 может прочитать как суммы в долларах. Проверьте результат в песочнице; обычное 1+1=2 без знаков доллара обрабатывается как арифметика.
-• «Плюсы Studio» (новое в 1.6.3) включает дополнительную замену знака + словом «плюс» до ru-normalizr. По умолчанию флажок включён, как в прежних версиях. Выключите его, чтобы проверить собственную обработку плюсов библиотекой, например в телефонах. ru-normalizr может озвучивать + в числах и формулах и при выключенном флажке. Обычные ручные ударения сохраняются в обоих режимах; точные замены verbatim защищены отдельно.
+• «Плюсы Studio» включает дополнительную замену знака + словом «плюс» до ru-normalizr; по умолчанию флажок включён. Выключите его, чтобы проверить собственную обработку плюсов библиотекой, например в телефонах. ru-normalizr может озвучивать + в числах и формулах и при выключенном флажке. Обычные ручные ударения сохраняются в обоих режимах; точные замены verbatim защищены отдельно.
 • Нажмите «Применить глобально», чтобы перенести локальные изменения в общие настройки. Сводка в «Настройки → Нормализация» показывает этапы для новых запусков синтеза без флажка «Текст уже подготовлен». Строка состояния показывает сохранённые настройки. Кнопка «Вернуть глобальные» отменяет локальные изменения.
 • Изменения библиотеки профилей записываются после подтверждения. Если отменить удаление профиля, его выбор в песочнице сохраняется.
 • Размер шрифта исходного и подготовленного текста меняется в нижней панели.
@@ -47671,27 +49465,27 @@ API Token нужен для создания новых речевых фраг�
 📖 6. Импорт и нарезка книг (EPUB, FB2, DOCX, TXT)
 На вкладке «Импорт книг» можно подготовить одну книгу или последовательно обработать несколько файлов:
 
-• Поддерживаемые форматы: .epub, .fb2, .docx, .txt.
+• Поддерживаемые форматы: .epub, .fb2, .docx, .txt. Импорт сначала читает TXT в UTF-8, при ошибке декодирования пробует Windows-1251. Результат сохраняется в UTF-8 и подходит для синтеза из папки.
 • Для пакетного импорта выберите несколько книг, задайте общие параметры и запустите очередь. Книги обрабатываются сверху вниз. Можно исправить выбранный путь, отсортировать книги по имени или переставить их стрелками. Естественная сортировка понимает обычные числа и самостоятельные римские номера томов I, II, …, X. Эти действия меняют только очередь; исходные файлы остаются на месте. Ошибка одного файла не мешает перейти к следующему.
 • Структура EPUB: используется порядок чтения книги, названия берутся из оглавления. Предисловие и другие разделы вне оглавления тоже сохраняются.
 • Автор извлекается из метаданных EPUB и FB2.
 • Извлечение текста EPUB/FB2: сохраняются абзацы и текст внутри выделений и ссылок; оформление исходной книги в TXT не переносится.
 • TXT можно нарезать регулярным выражением для заголовков, например ^Глава \d+ или ^Часть [IVXLCDM]+.
 • Переменные исходника: {name}, {book} и {filename} подставляют имя исходной книги без расширения, {title} подставляет заголовок извлечённой главы, {author} подставляет автора из EPUB/FB2. Если автора в метаданных нет, подставляется «Автор».
-• Переменные нумерации: {num} задаёт номер главы, который начинается заново в каждой книге; {book_index} задаёт позицию книги в текущем порядке очереди и одинакова для всех её глав. Ошибка отдельной книги сохраняет её позицию, поэтому номера следующих книг не сдвигаются.
-• Нумерация: {num:N} и {book_index:N} начинают счёт с N, форма :03d задаёт фиксированную разрядность, :00d (или :auto) включает адаптивную разрядность по всему диапазону. Оба параметра можно совместить: {book_index:8:03d} даёт 008, 009, 010 и далее. В обычных шаблонах без модификатора ведущие нули не добавляются; импорт книг сохраняет отдельное адаптивное правило.
+• Переменные нумерации: {num} задаёт номер главы, который начинается заново в каждой книге; {book_index} задаёт позицию книги в текущем порядке очереди, одинаковую для всех её глав. Ошибка отдельной книги сохраняет её позицию, поэтому номера следующих книг не сдвигаются.
+• Нумерация: {num:N} и {book_index:N} начинают счёт с N, форма :03d задаёт фиксированную разрядность, :00d включает адаптивную разрядность по всему диапазону. Оба параметра можно совместить: {book_index:8:03d} даёт 008, 009, 010 и далее. В обычных шаблонах без модификатора ведущие нули не добавляются; импорт книг сохраняет отдельное адаптивное правило.
 • Сохранение в один файл объединяет книгу в один TXT. Поле RegEx глав не используется, кнопка называется «Извлечь в TXT». В этом режиме {title} равно «Книга», а {num} всегда равен начальному номеру. Чтобы различать книги, используйте {book_index}, {name} или {book}. Шаблон «Название серии {book_index}» создаёт «Название серии 1.txt», «Название серии 2.txt» и далее.
 • Неизвестные переменные и неподдерживаемые параметры отклоняются до запуска. Готовый файл всегда получает расширение .txt. При совпадении имён добавляются суффиксы «(2)», «(3)» и далее; существующий файл не перезаписывается.
 
 📚 7. Глоссарий: ударения, термины и RegEx
 На вкладке «Глоссарий» можно настроить произношение имён, терминов и сокращений:
 
-• Ударения (+): добавьте плюс перед нужной гласной, например `з+амок` или `зам+ок`.
-• Термины: задайте замену сокращения или слова, например `ОС` → `операционная система`.
-• Регистр: включите точное совпадение, если правило должно учитывать заглавные и строчные буквы.
+• Ударения (+): добавьте плюс перед нужной гласной, например з+амок или зам+ок.
+• Термины: задайте замену сокращения или слова, например ОС → операционная система.
+• Регистр: включите «Чувствительно к регистру», если правило должно учитывать заглавные и строчные буквы.
 • RegEx: используйте регулярное выражение для повторяющихся замен, например для сносок или вариантов написания.
-• Verbatim: включите «Не нормализовать замену», если результат нужно сохранить буквально. Например, правило `убого` → `уб+о'го` оставит ручное ударение без изменений. По умолчанию термин ищется как целое слово; поиск внутри слова включается отдельно.
-• Шрифт редактора можно изменить в нижней панели.
+• Verbatim: включите «Не нормализовать замену (verbatim)», если результат нужно сохранить буквально. Например, правило убого → уб+о'го оставит ручное ударение без изменений. Флажок «Только слово целиком» по умолчанию включён; снимите его, чтобы искать совпадения внутри слов.
+• Шрифт редактора можно изменить в верхней панели над полем.
 • Импорт глоссария объединяет выбранные правила с текущими и по умолчанию сохраняет личные варианты при конфликте.
 • Кнопка «Удалить правила…» открывает поиск и вкладки для ударений, терминов и RegEx. Можно выбрать найденные строки, весь раздел или очистить глоссарий целиком.
 • Предпросмотр использует текущие правки редактора. Обычный синтез с включённым глоссарием читает сохранённый glossary.json; перед запуском приложение предложит сохранить несохранённые правки, а отказ отменит запуск. При выключенном глоссарии или «Текст уже подготовлен» его правила не применяются. Сохранить правки также можно кнопкой «Сохранить файл»; при смене папки кэша и закрытии приложение предложит решить, что делать с ними.
@@ -47708,7 +49502,7 @@ API Token нужен для создания новых речевых фраг�
 
 • Аудиопрофиль задаёт контейнер, кодек, битрейт, частоту, каналы и эффекты. Доступны MP3 (MP3), WAV (PCM), OGG (Vorbis), Ogg (Opus) и MP4/M4A (AAC-LC). OGG (Vorbis) сохраняется с расширением .ogg, Ogg (Opus) с расширением .opus. Профили можно добавлять, сохранять, удалять, импортировать и экспортировать; встроенные варианты служат шаблонами. Для AAC по умолчанию доступны «M4A · AAC речь 64 кбит/с» и «M4A · AAC речь 96 кбит/с», подходящие для M4A и M4B.
 • Перед сменой профиля или закрытием окна можно сохранить изменения либо отменить их. Профиль для книги и профиль экспорта выбираются независимо, а рядом показывается краткая расшифровка текущих параметров.
-• Для M4B выбирается совместимый профиль MP4/M4A (AAC-LC) без эффектов; названия глав и части, а также альбом настраиваются отдельно в строке M4B.
+• Для M4B выбирается совместимый профиль MP4/M4A (AAC-LC) без эффектов; названия глав и части настраиваются в строке M4B, а шаблон альбома — в «⚙ Настройки синтеза…», окне плана групп, локальных тегах группы или в «Настройки → Вывод и теги».
 • В «Настройки → Вывод и теги → Дополнительные параметры кодирования» поле «Кодировщик AAC» задаёт общий выбор для кодирования M4A/M4B при прямом синтезе, синтезе из папки и экспорте. Блок по умолчанию свёрнут; текущий кодировщик указан в его заголовке. Аудиопрофили этот выбор не меняют. По умолчанию используется «FFmpeg AAC». На macOS можно выбрать «Apple AudioToolbox (macOS)»; он может ускорить кодирование, но скорость зависит от системы, исходников и профиля. При его недоступности, несовместимости параметров или ошибке самого кодировщика приложение использует FFmpeg AAC и записывает причину в журнал. Речевой кэш и настройки тегов и глав сохраняются.
 
 🎵 9. Экспорт и сборка: аудиокниги, теги и обложки
@@ -47717,50 +49511,58 @@ API Token нужен для создания новых речевых фраг�
 • Добавляйте файлы в группы (для M4B это тома) или прямо в корень списка. Колонки «Исходник / группа» и «Title» отдельно показывают физическое имя и редактируемый медиатег. Группы можно объединять, разгруппировывать и очищать кнопками «🔗 Объединить», «📤 Разгруппировать» и «🧹 Очистить всё»; эти действия не удаляют исходные файлы.
 • При добавлении отдельных файлов или папки выберите назначение: текущая группа, корень проекта или новая группа. «Отмена», Escape и закрытие окна ничего не добавляют и не меняют сохранённый список.
 • Список, порядок, группы и изменения тегов автоматически восстанавливаются после перезапуска. Кнопка «🧹 Очистить всё» очищает сохранённый список; аудиофайлы на диске остаются нетронутыми. После очистки редактор сбрасывает имя, теги, обложку, склейку, подпапку и паузы к значениям по умолчанию, а общий шаблон группы сохраняет.
-• Длительности групп в дереве и «Общее время» суммируют длительности исходников, включая дробные секунды до округления итога. Добавляемые паузы и изменение скорости эффектами в эти показатели не входят. Обычная автоматическая группировка использует точные длительности и три паузы по умолчанию для новых групп. Разбиение M4B учитывает текущие паузы каждой исходной группы.
+• До готового аудио оценки TXT и групп в дереве считают подготовленные речевые символы и явные паузы текста и файла. RegEx, глоссарий, нормализатор, режим синтеза и фильтрация пустых фрагментов берутся из тех же настроек, что и при озвучке; при «Текст уже подготовлен» RegEx, глоссарий и нормализатор обходятся. Естественный темп голоса, эффекты и паузы самой выходной группы становятся известны после измерения готового аудио. Обычная автоматическая группировка использует точные длительности готовых источников, а разбиение M4B учитывает текущие паузы каждой исходной группы.
 • Панель «Настройки группы» разделена на вкладки «Основные», «Теги», «Массово» и «Шаблон». Во вкладке «Массово» можно перенести параметры склейки, подпапок и пауз на все группы либо применить теги к нужному набору элементов. При переносе пауз можно независимо выбрать начало, интервал между файлами и конец.
 • Естественная сортировка ставит «Глава 2» перед «Глава 10». При последовательной работе статус показывает этап и текущий файл. При параллельной обработке видны общий счётчик, число активных заданий и одно короткое текущее имя.
 • Выберите склейку в один файл или сохранение отдельных дорожек, профиль вывода и при необходимости примените скорость, тон или эхо. Строка «Паузы (мс)» задаёт начало, интервал между файлами и конец. Паузы применяются к целям со склейкой группы, включая M4B; при отдельных файлах и обновлении тегов не используются. Начальная и концевая паузы по умолчанию равны нулю. При разбиении M4B они добавляются к каждому тому и входят в длительности первой и последней главы; отдельных глав для тишины нет. Пауза между файлами действует между соседними главами внутри тома. Все паузы учитываются в длительности и разбиении M4B и добавляются к тишине, уже содержащейся в исходниках.
 • При склейке нескольких исходников звук декодируется и кодируется заново. Один совместимый MP3 или Opus при неизменных параметрах, без эффектов, пауз и обложки может сохраняться без перекодирования, если выключены таймкоды.
 • Теги и обложку можно задать для группы, файла, выделения или всего списка. Пустые поля группы заполняются данными первого исходного файла.
-• «Только обновить теги в исходных файлах» записывает теги и поддерживаемые обложки непосредственно в исходники без перекодирования звука. Папка и набор выходов, склейка, паузы и эффекты не используются; кнопка называется «Обновить теги».
+• «Только обновить теги в исходных файлах» записывает теги и поддерживаемые обложки непосредственно в исходники без перекодирования звука. Папка и набор выходов, склейка, паузы и эффекты не используются; кнопка называется «🏷 Обновить теги».
+• Режим обновления только тегов действует в текущем сеансе. Флажки подготовленного текста и применения тегов прямого синтеза также не включаются при следующем запуске приложения.
 • Перед обработкой программа проверяет наличие исходных аудиофайлов. Перед сборкой также проверяются совпадающие имена результатов.
 • Кнопка «📖 Разобрать M4B…» загружает главы готовой аудиокниги в дерево без предварительной нарезки на временные файлы. Главы можно переименовать, изменить их теги и сохранить в MP3, Opus, M4A или другом доступном формате. Режим обновления тегов в исходных файлах для таких виртуальных глав недоступен.
-
 • Длительность виртуальных глав в дереве, предпросмотре, разбиении и сборке определяется начальной и конечной меткой каждой главы, в том числе после восстановления сохранённого списка.
 
 🎚 9.1. Наборы вывода, M4B и дерево исходников
 • В деталях каждой цели можно включить «Создать файл таймкодов». Для каждого готового аудиофайла сохраняется UTF-8 TXT: по умолчанию рядом, с именем вида «Книга.mp3.chapters.txt». Папка, шаблон имени и строк настраиваются отдельно для каждой цели. Варианты «Оглавление», «YouTube» и «Диапазоны» выбираются в «Помощнике…»; строку можно редактировать вручную.
-• В строке таймкода доступны {title}/{name}, {index}, {start}, {end}, {duration}; время поддерживает :hms, :youtube, :hms_ms и :seconds, например {start:hms_ms} {title}. В имени TXT {audio_filename} означает полное имя готового аудио, {audio_stem} — имя без расширения. При добавленных источниках помощник и «Все результаты…» показывают реальные названия глав. Время предварительное: для TXT оно оценивается по символам, в экспорте берутся известные длительности источников. Неизвестная длительность показана как 0. В итоговый TXT попадают только измеренные метки.
+• В строке таймкода доступны {title}/{name}, {index}, {start}, {end}, {duration}; время поддерживает :hms, :youtube, :hms_ms и :seconds, например {start:hms_ms} {title}. В имени TXT {audio_filename} означает полное имя готового аудио, {audio_stem} — имя без расширения. При добавленных источниках помощник и «Все результаты…» показывают реальные названия глав. Время предварительное: в помощнике таймкодов TXT оценивается по исходным символам, в экспорте берутся известные длительности источников. План групп использует отдельную оценку после подготовки текста и учитывает явные паузы. Неизвестная длительность показана как 0. В итоговый TXT попадают только измеренные метки.
 • При склейке каждый исходный файл или TXT становится главой. Первая глава начинается с нуля и включает начальную паузу, промежуток между главами входит в предыдущую, концевая пауза входит в последнюю. При изменении скорости промежуточные метки пересчитываются по её коэффициенту; конец последней главы измеряется после обработки аудио. M4B использует одну шкалу для встроенных глав и TXT; встроенные метки округляются до миллисекунд. Каждый том получает свой TXT с отсчётом от нуля. С включёнными таймкодами обычный вывод перекодируется для измерения шкалы аудио.
 • Studio сохраняет измеренные границы глав в папке данных приложения. В синтезе при включённом «Пропускать уже готовые файлы» повторный запуск восстанавливает удалённый TXT или применяет новый шаблон строки, имени и папки без пересборки аудио и новых API-запросов, если точная шкала доступна. Неизменённый TXT не перезаписывается. Сохранённая шкала проверяется по физической версии аудио. У старого M4B можно прочитать встроенные главы; для старого MP3/Opus без сохранённой шкалы недостающие таймкоды потребуют обычной пересборки.
 • Для YouTube проверяются первая метка 00:00, хотя бы три главы, возрастающие метки и длительность от 10 секунд. Проверка действует и после ручной правки строки с {start:youtube}. При предупреждении сохраняются реальные границы. При ошибке записи TXT аудио остаётся на месте; если измеренная шкала доступна, следующий запуск повторяет только запись TXT. При обновлении только тегов TXT не создаётся.
 • «🧩 Набор выходов…» и «🧩 Выходы для книги…» позволяют получить несколько результатов за один запуск. Один формат можно добавить несколько раз с разными профилями, например Opus 32 и 48 кбит/с; для совпадающих имён задайте разные папки. В «Экспорте и сборке» для каждой цели доступны режимы «Как у группы», «Один файл» и «Отдельные файлы»; M4B всегда объединяет исходники в аудиокнигу с главами. Для одной цели используется общая папка, а для нескольких можно назначить свои папки или автоматически создать подпапки форматов. В деталях каждой цели задаётся шаблон имени файла; он применяется и к отдельным главам после разбора M4B. Пустое поле сохраняет прежнее имя, а расширение выбранного формата добавляется автоматически. Такой шаблон подходит и для массового переименования результатов без изменения исходников.
 • Пункт «Сохранённые параметры» в списке профилей оставляет ранее заданные битрейт, частоту, каналы и эффекты цели. Изменение имени, папки или режима склейки их не заменяет. Чтобы взять другие настройки звука, явно выберите именованный профиль или «Текущие параметры», то есть настройки, действующие сейчас.
-• В «Синтезе из папки» для MP3, Opus, OGG (Vorbis), M4A и WAV по умолчанию выбрано «Отдельные файлы»: по одному на TXT. Режим «Один файл» объединяет TXT каждой виртуальной группы, а без плана объединяется весь выбранный набор. Например, добавьте MP3 по главам, второй MP3 по группам и M4B по группам. При нескольких целях незаданные пути заменяются отдельными подпапками по формату и профилю внутри общей папки аудио; при выборе одной папки задайте разные шаблоны имён. Группы можно создать кнопкой «Выделенное в часть» или оценочным планом. Обычная склейка поддерживает эффекты профиля. Готовые группы собираются в фоне параллельно с синтезом следующих TXT. В больших очередях общая строка активности обновляется быстрее. Шаблон имени файла в деталях цели редактируется для всех форматов, включая M4B: пустое поле наследует имя группы, а для M4B без групп наследуется текущий шаблон плана книги; любое заполненное поле задаёт имя результата этой цели и сохраняется при импорте настроек и повторном запуске.
+• В «Синтезе из папки» для MP3, Opus, OGG (Vorbis), M4A и WAV по умолчанию выбрано «Отдельные файлы»: по одному на TXT. Режим «Один файл» объединяет TXT каждой группы. При включённом сохранении физических подпапок группы берутся из дерева; без групп объединяется весь выбранный набор. Например, добавьте MP3 по главам, второй MP3 по группам и M4B по группам. При нескольких целях незаданные пути заменяются отдельными подпапками по формату и профилю внутри общей папки аудио; при выборе одной папки задайте разные шаблоны имён. Группы можно создать кнопкой «Выделенное в часть» или оценочным планом. Обычная склейка поддерживает эффекты профиля. Готовые группы собираются в фоне параллельно с синтезом следующих TXT. В больших очередях общая строка активности обновляется быстрее. Шаблон имени файла в деталях цели редактируется для всех форматов, включая M4B: пустое поле наследует имя группы, а для M4B без групп наследуется текущий шаблон плана книги; любое заполненное поле задаёт имя результата этой цели и сохраняется при импорте настроек и повторном запуске.
+• В предпросмотре плана можно присоединить часть к предыдущей или объединить несколько соседних частей. Окно показывает суммарную оценку длительности и предлагает выбрать имя и источник локальных тегов. «Использовать план» сохраняет черновик в форме; дерево меняется после «Подготовить». «Отмена» закрывает просмотр без сохранения его правок. Ручное слияние может превысить заданный лимит длительности или числа TXT. В колонке «Длительность» дерева источников оценка отмечена знаком ≈. Когда отдельный выход готов, вместо оценки показывается его фактическая длительность; при различиях между готовыми форматами показан диапазон. Для группы используется длительность итогового файла с его паузами и эффектами, а без такого файла суммируются готовые главы общего формата. Если создаётся только групповой файл, у отдельных глав остаются оценки. В открытом окне плана статистика неизменённых TXT повторно используется при смене только скорости оценки; изменение правил подготовки запускает новый разбор. Измерения готового аудио сохраняются с сеансом и повторно используются для неизменённого аудио.
+• При повторной подготовке «Исходные тома» восстанавливают основу предыдущего разбиения, чтобы не добавлять новый уровень суффиксов. «Текущие части» позволяет намеренно делить уже созданные части. Если внутри исходного тома сохранены разные локальные теги, выберите текущие части или явно объедините их с выбором тегов. При объединении соседних частей в дереве тоже можно выбрать существующее имя или ввести своё.
 • Если M4B дополнительно разделяется по длительности, границы обычной склейки не меняются. Дерево сохраняет группы для MP3, Opus и других обычных форматов; уточнённые части M4B запоминаются отдельно для повторного запуска.
-• Подготовленный оценочный план задаёт группы и для обычной склейки MP3, Opus и других форматов. Повторная подготовка того же плана сохраняет готовность неизменённых результатов при включённом пропуске готовых файлов. Если расчёт устарел, прежние группы остаются в дереве. Статус «Ожидание сборки» у главы означает, что её групповой файл ещё не завершён; без строки группы активный файл показывается в общей строке состояния.
+• Подготовленный оценочный план задаёт группы и для обычной склейки MP3, Opus и других форматов. Повторная подготовка того же плана сохраняет готовность неизменённых результатов при включённом пропуске готовых файлов. Если расчёт устарел, прежние группы остаются в дереве. Статус «⏳ Ожидание сборки...» у главы означает, что её групповой файл ещё не завершён; без строки группы активный файл показывается в общей строке состояния.
 • Шаблон обычной склейки при синтезе: {name}, {group} и {title} подставляют имя группы, {book} подставляет название книги; {group_index} означает номер группы, {file_index} означает номер первого файла в ней; {index}, {num}, {part} и {volume} обозначают номер группы, как {group_index}. Например, {book} — Часть {part:1:02d} создаёт имена с номерами 01, 02 и далее. {filename} и {first_name} подставляют имя первого TXT без расширения, {last_name} подставляет имя последнего; {range} задаёт диапазон глав. Пустой шаблон использует имя группы, а без плана подставляется имя книги. У отдельных файлов {name} и {filename} означают имя TXT, а {index} и {chapter} означают его позицию в очереди.
 • Для шаблона имени группы доступны {num}, {num:N}, фиксированная форма {num:03d} и адаптивная форма {num:00d}. При адаптивной форме после появления 10-й группы уже созданные автоматические группы получают ведущий ноль, а после 100-й получают два нуля; группу, которую переименовали вручную, программа не меняет.
 • Флажок «Параллельно» на вкладке «Экспорт и сборка» позволяет одновременно обрабатывать независимые файлы и группы текущего формата. По умолчанию он снят, чтобы снизить нагрузку на процессор и диск. Форматы набора обрабатываются по очереди, а прогресс обновляется по мере завершения файлов. Номера исходных групп, томов и глав одинаковы при последовательной и параллельной обработке.
 • M4A использует MP4-контейнер с аудио AAC-LC. M4B хранит аудиокнигу в MP4-контейнере с AAC-LC, главами, тегами и обложкой; каждый исходный аудиофайл или TXT становится отдельной главой. Для M4B используется совместимый аудиопрофиль MP4/M4A (AAC-LC) без эффектов, а границы томов, главы и их метаданные настраиваются отдельно.
+• В новых M4B язык текстовой дорожки глав совпадает с языком аудио; по умолчанию он русский. Запись языка меняет только метаданные готовой сборки. Уже созданные M4B автоматически не исправляются.
 • При новой сборке M4B время меток глав уточняется по длительности фактически обработанного звука с учётом пауз между главами. Это устраняет накопление сдвига при приблизительной длительности исходных MP3. Если уточнение недоступно, используются исходные длительности с предупреждением в журнале. Метки в контейнере округляются до миллисекунд; уже готовые M4B не переписываются автоматически.
+• При разбиении группы с автоматически созданным шаблоном {range} диапазон имени пересчитывается по главам каждой части. Ручное имя и имя физической подпапки сохраняются, а новые части получают локальные суффиксы.
 • Шаблон имени части M4B: при синтезе {book} означает поле «Название книги»; при пустом поле используется непустой общий альбом без переменных шаблона или имя входной папки. При экспорте {book} означает имя группы. {name}, {group}, {title} и {source_name} подставляют текущее имя группы. {source_title} подставляет её исходный Title, если он есть; {filename} подставляет физическое имя исходника без расширения. {part}, {num}, {volume} и {index} означают номер выходного тома, {parts} означает общее число томов книги. При экспорте {group_index} означает позицию исходной группы в общем порядке дерева, {file_index} означает номер первой главы части внутри этой группы. В синтезе M4B {group_index} означает номер группы или части итогового плана, {file_index} означает номер первой главы в этой части. При экспорте всей книги одной серии с нумерацией с 1 и одним томом на группу номера группы и тома совпадают; при разбиении экспортной группы, обработке разных книг или выборе части импортированной серии могут различаться. {chapter}, {first_index} и {first} означают номер первой главы части, {last_index} и {last} означают номер последней, {range} задаёт диапазон глав. {first_name} и {last_name} подставляют названия первого и последнего исходников, {chapter_count} показывает число глав в плане книги или экспортной группе. Также доступны {format}, {ext}, {profile} и {author}. {profile} подставляет сохранённое значение профиля цели; для текущих параметров это поле пусто. При именовании результатов синтеза {author} подставляет локального исполнителя группы; у отдельных TXT он пуст. При экспорте тома объединяются в серию по непустому альбому и эффективному исполнителю альбома; если последний не задан, используется исполнитель. Импортированные номера disc/track сохраняются и при выборе одного тома.
 • Если разные группы M4B при экспорте получают одинаковое имя, первый результат сохраняет его, а следующие получают первый свободный суффикс «Часть 2», «Часть 3» и далее в порядке дерева. Имена, занятые другими результатами текущего плана, пропускаются.
-• Шаблон меток глав M4B: пустое поле сохраняет текущие названия. {name}, {title} и {chapter_title} означают редактируемый Title главы, {source_title} означает исходный Title или метку главы, {filename} означает физическое имя исходного файла без расширения, а {source_name} подставляет сохранённое имя источника, которое в старых проектах виртуальных глав может отличаться от имени контейнера. {global_index} означает сквозной номер главы в книге, {volume_index} означает номер главы внутри текущего тома. В экспорте {group_index} означает позицию исходной группы в общем порядке дерева, {file_index} означает номер главы внутри этой группы; при разбиении её номер сохраняется. В синтезе M4B {group_index} означает номер группы или части итогового плана, {file_index} означает номер главы внутри этой части. {author} в метках глав использует локального исполнителя группы или общий тег исполнителя; явное пустое локальное значение очищает его. {index}, {chapter} и {num} обозначают тот же сквозной номер. {part} и {volume} означают номер текущего тома, {parts} показывает общее число томов, {chapter_count} показывает число глав книги, {volume_chapter_count} показывает число глав текущего тома. Сквозная нумерация продолжается между экспортными группами одной серии по правилу альбома и исполнителя выше. Также доступны {book}, {group}, {format}, {ext}, {profile} и {author}.
-• Нумерация в шаблонах: обычное :N задаёт начальный номер счётчика, :03d задаёт фиксированную разрядность, :00d (или :auto) задаёт адаптивную по общему диапазону, а :N:03d совмещает старт и фиксированную ширину. Например, {global_index:10:03d} начинает сквозной счёт с 010, {volume_index:0:00d} подберёт ширину по числу глав тома, а {volume:1:02d}-{file_index:1:03d} даёт имена 01-001, 01-002 и далее. У общих количеств вроде {parts} и {chapter_count} число после двоеточия остаётся шириной форматирования. Поле {num} зависит от контекста: при импорте это номер главы внутри каждой книги, в имени части M4B это номер тома, в метках глав M4B это сквозной номер главы.
-• Кнопка «Помощник…» рядом с полем шаблона показывает только доступные здесь переменные, позволяет независимо задать начальный номер, фиксированную или адаптивную разрядность и выводит несколько примеров. Флажок «Адаптивно» вставляет :00d и подбирает ширину по полному диапазону групп, файлов, глав или томов. При загруженных данных предпросмотр учитывает текущие источники и их порядок, названия, режим склейки, доступные длительности, разбиение, формат и профиль. При открытии помощник учитывает несохранённое название книги в настройках синтеза и пределы разбиения M4B в параметрах экспорта. Примеры альбома используют тот же приоритет локальных тегов, шаблона и общих настроек, что и сборка, с учётом флажка применения тегов. После уточнения длительностей границы томов могут измениться. Для обычного имени выходного файла доступны {name}/{title} (название элемента), {filename} (физическое имя исходного контейнера), {group_index} (номер исходной группы), {file_index} (номер файла в ней), {index}/{num} (номер файла либо группы при склейке), {chapter} (номер файла либо первой главы при склейке), а также {book}, {group}, {source_name}, {source_title}, {range}, {format}, {ext}, {profile} и {author}. Для имени тома M4B доступны также {part}, {parts}, {first_index}, {last_index}, {first_name} и {last_name}. У виртуальных глав одного M4B физическое имя общее; для различимых результатов используйте название главы или её номер. Учебные примеры импорта не заменяют полный список реальных результатов. Собственные варианты сохраняются отдельно для каждого вида шаблона после «Применить»; встроенные нельзя изменить или удалить.
-• «Все результаты…» в помощнике открывает полный список по текущему черновику: исходные и получающиеся имена, группы/тома и полные пути. Для меток M4B показываются все главы, для альбома показываются значения с учётом локальных тегов. Доступны поиск, прокрутка, подробности строки и копирование списка. Просмотр не применяет шаблон и не создаёт аудио; в редакторе набора учитываются несохранённые папки. При экспорте список охватывает всё дерево независимо от выделения; в помощнике отдельной цели показываются результаты этой цели, а в общих параметрах M4B показываются результаты всех включённых целей M4B. При синтезе используется вся текущая очередь TXT. Кнопка «Обновить» заново читает текущие данные и уточнённые длительности; при повторных нажатиях во время расчёта следующий пересчёт использует последний вариант. Устаревший результат не подменяет актуальный, а ошибки расчёта не оставляют прежний список. Быстрые правки в больших очередях объединяются после короткой паузы ввода; до завершения расчёта «Применить» и полный просмотр недоступны. Перед применением проверяются актуальные данные, а общий шаблон проверяется даже при собственных именах всех целей. Принятые границы M4B сохраняются отдельно для каждой цели, включая одинаковые аудиопараметры с разными именами. До получения аудио границы M4B предварительные. Имена групп синтеза показываются для текущего состава; новое разбиение определяется параметрами плана. Для разбиения дерева по лимитам M4B показываются все новые имена до изменения дерева. До извлечения глав при импорте полный список недоступен, а шаблон новых экспортных групп не переименовывает существующие. Окно объясняет эти ограничения.
+• Шаблон меток глав M4B: пустое поле сохраняет текущие названия. {name}, {title} и {chapter_title} означают редактируемый Title главы, {source_title} означает исходный Title или метку главы, {filename} означает физическое имя исходного файла без расширения, а {source_name} подставляет сохранённое имя источника, которое в старых проектах виртуальных глав может отличаться от имени контейнера. {global_index} означает сквозной номер главы в книге, {volume_index} означает номер главы внутри текущего тома. В экспорте {group_index} означает позицию исходной группы в общем порядке дерева, {file_index} означает номер главы внутри этой группы; при разбиении её номер сохраняется. В синтезе M4B {group_index} означает номер группы или части итогового плана, {file_index} означает номер главы внутри этой части. {author} в метках глав использует локального исполнителя группы или общий тег исполнителя; явное пустое локальное значение очищает его. {index}, {chapter} и {num} обозначают тот же сквозной номер. {part} и {volume} означают номер текущего тома, {parts} показывает общее число томов, {chapter_count} показывает число глав книги, {volume_chapter_count} показывает число глав текущего тома. Сквозная нумерация продолжается между экспортными группами одной серии по правилу альбома и исполнителя выше. Также доступны {book}, {group}, {format}, {ext} и {profile}.
+• Нумерация в шаблонах: обычное :N задаёт начальный номер счётчика, :03d задаёт фиксированную разрядность, :00d (равнозначно :auto; помощник вставляет :00d) задаёт адаптивную по общему диапазону, а :N:03d совмещает старт и фиксированную ширину. Начало может быть любым неотрицательным целым числом. Например, {global_index:10:03d} начинает сквозной счёт с 010, {volume_index:0:00d} подберёт ширину по числу глав тома, а {volume:1:02d}-{file_index:1:03d} даёт имена 01-001, 01-002 и далее. Обычный {range} по умолчанию подставляет адаптивный диапазон вида 01-10 или 001-010; {range:0:00d} (или {range:0:auto}) для 634 глав даёт 000-099 у первой сотни и 600-633 у последней части; {range:10} сдвигает отсчёт к 10; {range:0:d} убирает ведущие нули. В режиме «Отдельные файлы» {range} даёт один номер, а для групповой части сохраняет обе границы, даже если в ней одна глава. У общих количеств вроде {parts} и {chapter_count}, а также у отдельных границ вроде {first_index} число после двоеточия остаётся шириной форматирования, а не стартом. Адаптивная ширина границ учитывает всю последовательность глав, а количества форматируются по собственному значению. Поле {num} зависит от контекста: при импорте это номер главы внутри каждой книги, в имени части M4B это номер тома, в метках глав M4B это сквозной номер главы.
+• Кнопка «Помощник…» рядом с полем шаблона показывает только доступные здесь переменные, позволяет независимо задать начальный номер, фиксированную или адаптивную разрядность и выводит несколько примеров. Для числовых полей флажок «Адаптивно» выбран по умолчанию: он вставляет :00d и подбирает ширину по полному диапазону соответствующего счётчика. Можно отключить его и выбрать фиксированную разрядность от 1 до 9 знаков или обычные номера. При переключении полей в открытом окне флажок сохраняет своё состояние. Введённый шаблон меняется только при вставке или применении. У индекса в шаблонах таймкодов доступна только фиксированная разрядность. При загруженных данных предпросмотр учитывает текущие источники и их порядок, названия, режим склейки, доступные длительности, разбиение, формат и профиль. При открытии помощник учитывает несохранённое название книги в настройках синтеза и пределы разбиения M4B в параметрах экспорта. Примеры альбома используют тот же приоритет локальных тегов, шаблона и общих настроек, что и сборка, с учётом флажка применения тегов. После уточнения длительностей границы томов могут измениться. Для имени выходного файла и тома M4B доступны {name}/{title} (название элемента), {filename} (физическое имя исходного контейнера), {group_index} (номер исходной группы), {file_index} (номер файла в ней), {index}/{num} (номер файла либо группы при склейке), {chapter} (номер файла либо первой главы при склейке), {part}/{volume}, {parts}, {chapter_count}, {first_index}/{first}, {last_index}/{last}, {first_name}, {last_name}, а также {book}, {group}, {source_name}, {source_title}, {range}, {format}, {ext}, {profile} и {author}. У виртуальных глав одного M4B физическое имя общее; для различимых результатов используйте название главы или её номер. Учебные примеры импорта не заменяют полный список реальных результатов. Собственные варианты сохраняются отдельно для каждого вида шаблона после «Применить»; встроенные нельзя изменить или удалить.
+• «Все результаты…» в помощнике показывает исходные и будущие имена, группы/тома и полные пути по текущему черновику. Для меток M4B показываются все главы, для альбома учитываются локальные теги. Доступны поиск, прокрутка, подробности строки и копирование списка. Просмотр не применяет шаблон и не создаёт аудио; в редакторе набора учитываются несохранённые папки.
+• При экспорте полный просмотр охватывает всё дерево независимо от выделения. Помощник отдельной цели показывает её результаты, общие параметры M4B — результаты всех включённых целей M4B. При синтезе используется вся текущая очередь TXT. При импорте «Все результаты…» читает выбранные книги и показывает реальные главы и будущие пути до сохранения TXT; большая очередь может занять время. Шаблон новых экспортных групп не переименовывает существующие группы.
+• Кнопка «Обновить» заново читает текущие данные и уточнённые длительности. Повторные нажатия во время расчёта запускают следующий пересчёт с последним вариантом; устаревший результат не подменяет актуальный, а ошибка расчёта не оставляет прежний список. Быстрые правки в больших очередях объединяются после короткой паузы ввода. До завершения расчёта «Применить» и полный просмотр недоступны. Перед применением проверяются актуальные данные; общий шаблон проверяется даже при собственных именах всех целей.
+• Принятые границы M4B сохраняются отдельно для каждой цели, в том числе при одинаковых аудиопараметрах и разных именах. До получения аудио границы предварительные. При разбиении дерева по лимитам M4B все новые имена показываются до изменения дерева.
+• Предпросмотр в окне подготовки плана показывает будущие части по черновым лимитам, число TXT и оценочную длительность. Чтение идёт в фоне. Повторный просмотр и применение используют сохранённые оценки, если TXT и настройки подготовки текста не изменились.
 • M4B можно разделить по длительности или количеству глав. Глава никогда не режется внутри; если одна глава с учётом пауз длиннее лимита, том может превышать этот лимит. Для книг длиннее 24 часов по умолчанию используется предел 23 ч 50 мин на том. Проверка фактической длительности может уточнить границы частей после синтеза всех глав.
 • В окне «Авто-разбивка» кнопка «Разбить по лимитам M4B» создаёт части каждой существующей группы прямо в дереве до кодирования. Порядок и данные исходников, границы виртуальных глав, настройки группы и обложка сохраняются; аудио на диске не меняется. Используются точные положительные длительности и все три паузы группы; неизвестные длительности вызывают ошибку. При нескольких включённых M4B-целях выберите нужную, без них используются общие лимиты M4B экспорта. Предел длительности ограничен 23 ч 50 мин, включая явно заданные 24 часа; главы не разрезаются.
 • Имена частей дерева можно изменить шаблоном и проверить через «Помощник…», включая «Все результаты…». По умолчанию {group}-{part} даёт «Серия. Том 5-1», «Серия. Том 5-2»; {group}-{part:00d} для десяти частей даёт номера 01…10. {group}, {name}, {book} означают имя исходной группы, {part}, {index}, {num} означают номер части, {parts} показывает число частей; доступны {first_index}, {last_index}, {range}, {first_name}, {last_name}, {author}. Нумерация начинается заново для каждой исходной группы. Предпросмотр учитывает выбранные лимиты, длительности и паузы, совпадающие имена отклоняются до изменения дерева. Шаблон имени файла в цели может задать итоговому аудио другое имя.
-• «Старт (Все)» создаёт все включённые выходы для очереди TXT. Без предварительного плана обычная склейка даёт один файл, а M4B создаёт одну книгу, которую программа при необходимости разделит на тома; с планом используются его группы. Если виртуальная группа создана, ход сборки виден в её строке; без группы имя собираемого файла показывается в общей строке состояния, а результат отмечается у исходных глав. «Старт (Выбранные)» обрабатывает только выделенные файлы или ветки.
+• «Старт (Все)» создаёт все включённые выходы для очереди TXT. При сохранении физических подпапок каждая верхняя подпапка задаёт отдельную группу для склейки и M4B. Без таких групп очередь считается одной книгой, а при наличии виртуального плана используются его группы. M4B при необходимости делится на тома. Если виртуальная группа создана, ход сборки виден в её строке; без группы имя собираемого файла показывается в общей строке состояния, а результат отмечается у исходных глав. «Старт (Выбранные)» обрабатывает только выделенные файлы или ветки.
 • Пропуск готовых файлов действует отдельно для выходов: неизменённый успешный M4B не кодируется заново, если его путь, параметры и план частей остались прежними. Полностью готовая книга не запускает повторное измерение даже при включённой перестройке по фактической длительности. Готовность частей сохраняется при обработке выбранных групп, следующих частей и после перезапуска. Успешно сохранённые части запоминаются и при незавершённом общем запуске. Восстановление соседнего тома и добавление или изменение одной цели сохраняют остальные успешные результаты, если их итоговые пути и параметры не изменились.
 • Когда недостающий M4B требует проверки длительности книги, при включённом кэшировании приложение читает сохранённые фрагменты глав, а готовые отдельные выходы сохраняют статус «Готово». Если проверка меняет границы томов, пересобираются только затронутые части. Изменённые тексты, параметры, теги, пути, границы частей и незавершённые выходы требуют обновления затронутых результатов.
 • Большие группы собираются потоково, без временной несжатой копии всей книги. Делить группу вручную из-за большого числа фрагментов и ограничения длины команды FFmpeg не требуется.
 • Для M4B группы одной книги по умолчанию получают общий альбом и номера томов. Приоритет альбома: локальный тег части, нестандартный пользовательский шаблон альбома M4B, тег «Альбом» из настроек, затем стандартный шаблон {book} с именем книги или папки. Если одновременно оставить пустыми шаблон и тег, альбом не записывается. Разные значения альбома по томам могут разделить их в медиатеке. Для каждой части можно отдельно переопределить название, исполнителя, исполнителя альбома, альбом, жанр, композитора, год и обложку. Текстовые значения передаются всем выбранным форматам, где контейнер поддерживает соответствующее поле. Обложки JPEG/PNG записываются в MP3 (MP3), OGG (Vorbis), Ogg (Opus), MP4/M4A (AAC-LC) и M4B (AAC-LC); WAV (PCM) получает поддерживаемые текстовые теги, но не переносимую обложку.
-• На вкладке «Синтез из папки» флажок «Включать подпапки (дерево)» показывает TXT из вложенных каталогов. Их структура повторяется в выводе только при включённой настройке «Повторять структуру подпапок в выходной папке». В «Настройках синтеза» можно отдельно задать логическое название текущей книги для {book} и стандартного альбома; это значение связано с выбранной входной папкой и не переносится в другую книгу автоматически. Кнопка «🧩 Подготовить план групп…» создаёт виртуальные группы TXT для всех выходов с режимом «Один файл», включая M4B. Соседние группы можно объединять и переименовывать, не меняя файлы на диске.
-• Очередь последней папки сохраняется между запусками: группы, порядок, имена, локальные теги, исключённые TXT и сведения о готовых файлах. «Обновить папку» сохраняет разбиение, добавляет новые TXT и убирает отсутствующие. При выборе другой папки прежние группы в неё не переносятся.
+• Флажок «Включать подпапки как дерево в «Синтезе из папки»» в «Настройки → Папки» и «Включать подпапки как дерево» в «⚙ Настройки синтеза…» показывают TXT из вложенных каталогов. Их структура повторяется в выводе только при включённой настройке «Повторять структуру подпапок в выходной папке». В «⚙ Настройки синтеза…» можно отдельно задать логическое название текущей книги для {book} и стандартного альбома; это значение связано с выбранной входной папкой и не переносится в другую книгу автоматически. Кнопка «🧩 Подготовить план групп…» создаёт виртуальные группы TXT для всех выходов с режимом «Один файл», включая M4B. Соседние виртуальные группы можно объединять и переименовывать, не меняя файлы на диске. Флажок «Сохранять границы физических подпапок при разбиении» включён по умолчанию и доступен в «⚙ Настройки синтеза… → M4B после синтеза» и подготовке плана. Длинный «Том 01» делится на «Том 01-1», «Том 01-2», а соседние тома сохраняются. Суффиксы выравниваются по числу частей тома: для десяти частей это «Том 01-01» … «Том 01-10»; фактическое переразбиение M4B тоже учитывает эти границы. При снятом флажке новый план строится по всей очереди. Уже принятые виртуальные группы сохраняются до пересоздания плана или сброса. Явный шаблон имени файла цели сохраняет приоритет, а {part} остаётся сквозным номером выходного тома.
+• Очередь последней папки сохраняется между запусками: группы, порядок, имена, локальные теги, исключённые TXT и сведения о готовых файлах. «🔄 Обновить папку» сохраняет разбиение, добавляет новые TXT и убирает отсутствующие. При выборе другой папки прежние группы в неё не переносятся.
 • Кнопка «↩ Сбросить разбиение…» справа от «Обновить папку» после подтверждения возвращает структуру папки и ранее исключённые файлы, сбрасывая виртуальные группы и их локальные теги. Готовое аудио и исходные файлы остаются на диске. При включённом пропуске готовых файлов сам сброс не вызывает пересборку неизменённых результатов; изменение состава, порядка, тегов или других параметров выхода требует обновления затронутых результатов. Если ручные группы содержат TXT из подпапок, перед отключением подпапок нужно сбросить разбиение.
 • Статус виртуальной группы учитывает все её выходы. Пока хотя бы один формат собирается, группа показывает активные форматы; «Готово» появляется только после успешного завершения всех выходов. Ошибка или предупреждение одного формата не скрывается успешным завершением другого.
 
@@ -47773,10 +49575,11 @@ API Token нужен для создания новых речевых фраг�
 • Нажмите «Обновить», чтобы загрузить таблицу кэша. Запуск приложения и открытие вкладок не загружают записи. Тип индекса определяется в фоне по служебному указателю и существующим файлам, без загрузки записей. В списке «На странице» можно выбрать 20, 50, 100, 500 или 1000 записей для JSON и SQLite. По умолчанию выбрано 1000; настройка сохраняется. При смене размера строка, видимая вверху таблицы, остаётся в поле зрения. В SQLite при очень длинных текстах строк может быть меньше; остальные доступны на следующих страницах. Для перехода используйте «Первая», «← Назад» и «Далее →».
 • Поле «Поиск по тексту или хэшу» без учёта регистра проверяет исходный и подготовленный текст, а также хэш. «Сортировка» задаёт порядок по хэшу, числу использований, последнему использованию или дате создания. Хэш сортируется по возрастанию; для остальных полей доступны оба направления. Поиск и сортировка выполняются в фоне по всему индексу. Смена поискового запроса или сортировки открывает первую страницу. Одинаковые значения упорядочиваются по хэшу. Во время синтеза статистика может меняться; нажмите «Обновить», чтобы увидеть актуальный порядок.
 • Для SQLite-кэша требуется локальный диск: режим WAL не предназначен для общей базы на сетевом диске или NAS. Одновременная запись из нескольких экземпляров Studio блокируется. Применяется режим надёжности FULL.
-• «Сохранять кэш каждые (фрагментов)» задаёт число новых фрагментов до записи. Можно указать любое положительное целое число; по умолчанию 100. Завершение, остановка и закрытие сохраняют оставшиеся изменения. Для SQLite это COMMIT без копии всей базы. Заполнение внутреннего буфера SQLite может вызвать более раннюю запись. Во время синтеза таблица SQLite показывает и ожидающие сохранения записи; кнопка «Обновить» не вызывает досрочный COMMIT. Обычный синтез не создаёт резервных копий SQLite; постоянного .sqlite.bak нет. Новые аудиофайлы публикуются отдельными версиями; служебные записи восстановления позволяют завершить прерванную локальную запись без повторной озвучки.
+• «Сохранять кэш каждые (фрагментов)» задаёт число новых фрагментов до записи. Можно указать любое положительное целое число; по умолчанию 100. Завершение, остановка и закрытие сохраняют оставшиеся изменения. Для SQLite это COMMIT без копии всей базы. Заполнение внутреннего буфера SQLite может вызвать более раннюю запись. Во время синтеза таблица SQLite показывает и ожидающие сохранения записи; кнопка «Обновить» не вызывает досрочный COMMIT. Обычный синтез не создаёт резервных копий SQLite; постоянного .sqlite.bak нет. Новые аудиофайлы публикуются отдельными версиями; готовый временный OGG передаётся SQLite без дополнительного копирования аудио.
+• «Восстанавливать новые фрагменты SQLite после сбоя» в «Настройки → Кэш» по умолчанию включено. Служебные JSON-записи позволяют завершить прерванную локальную публикацию без повторной озвучки. При отключении новые речевые фрагменты записываются без такого журнала. После неожиданного завершения приложения или отключения питания последние фрагменты могут не попасть в индекс; повторный синтез может потребовать повторного запроса к API. Проверки целостности и сохранение при штатной остановке действуют в обоих режимах. Флажок применяется к заданиям, запущенным после сохранения настроек. Старые незавершённые записи восстанавливаются всегда; обслуживание и перекодирование кэша используют защищённую публикацию независимо от флажка.
 • «Копия индекса» сохраняет метаданные действующего индекса по выбранному пути вне папки кэша. Ручные копии автоматически не удаляются. Для SQLite нужно новое имя файла: существующий файл не перезаписывается. В подпапке index_backups создаётся страховочная копия SQLite при переходе на JSON или пересоздании прежней базы. Копия исходного JSON при переходе на SQLite создаётся только при включённом флажке в подтверждении. После успешной операции, создавшей страховочную копию, остаётся последняя такая копия; прежние копии, созданные до введения этой политики, автоматически не удаляются. Копия индекса не возвращает удалённые аудиофайлы.
 • Перед удалением выбранных записей, оптимизацией, перекодированием Vorbis → Opus и очисткой всего кэша в подтверждении можно включить «Создать полный ZIP-архив кэша перед изменениями»; по умолчанию флажок выключен. Если выбранный ZIP создать не удаётся, изменения не начинаются. При оптимизации без записей для удаления архив не создаётся. Архивация с последующим удалением уже сохраняет полный ZIP и не создаёт дополнительную копию индекса.
-• Для переноса и полного восстановления кэша используйте ZIP: он содержит действующий индекс, аудио и пользовательские файлы кэша. Неактивные индексы, index_backups, служебные файлы записи, символьные ссылки и служебные файлы macOS исключаются. SQLite-индекс включается через согласованный снимок Backup API; аудио записывается в ZIP напрямую без предварительного копирования всей папки. Архив сохраняется вне папки кэша. Простое копирование живого файла базы может пропустить последние изменения в WAL. После распаковки используйте всю восстановленную папку кэша.
+• Для переноса и полного восстановления кэша используйте ZIP: он содержит действующий индекс, аудио и пользовательские файлы кэша. Неактивные индексы, index_backups, служебные файлы записи, символьные ссылки и служебные файлы macOS исключаются. SQLite-индекс включается через согласованный снимок Backup API; аудио записывается в ZIP напрямую без предварительного копирования всей папки. Для архива выберите обычный файл вне папки кэша. Studio сохраняет все точки в имени и при необходимости добавляет расширение .zip. Простое копирование живого файла базы может пропустить последние изменения в WAL. После распаковки используйте всю восстановленную папку кэша.
 • При повторном запуске готовые фрагменты кэша используются без новых запросов. Если включён пропуск готовых файлов, успешные результаты не собираются повторно.
 • В «Синтезе из папки» этап «Подготовка» означает обработку TXT до первого нового запроса к API: чтение, нормализацию при включённой настройке, разбиение на фрагменты и поиск готовой речи в постоянном кэше или временных фрагментах открытого приложения. Формируется список аудиофрагментов для сборки; подпись может показывать имя TXT. Поиск речи выполняется в обычном ходе обработки главы. Если все нужные фрагменты уже доступны, глава проходит подготовку без новых запросов и передаётся на необходимую сборку. Уже готовые неизменённые выходы при включённом пропуске сохраняют статус «Готово».
 • «Синтез» появляется перед первым новым запросом к API текущего TXT и сохраняется до окончания озвучки главы. Нижняя подпись показывает последний отправленный фрагмент и меняется перед следующим запросом. Шкала и проценты обновляются независимо от подписи, по мере обработки фрагментов. 100% означает, что все фрагменты текущего TXT обработаны; последующая сборка выходных аудиофайлов отображается отдельно. Следующий TXT начинает подготовку отдельно: полностью закэшированная глава не требует стадии новых запросов.
@@ -47796,7 +49599,7 @@ API Token нужен для создания новых речевых фраг�
 • Кэш можно сохранить в ZIP без служебных файлов macOS. Архив нужно сохранять вне папки кэша. При выборе очистки после архивации удаляются только аудиоданные и индекс; файл глоссария остаётся.
 
 🔐 10.1. Импорт и экспорт конфигурации
-• В окне «Импорт/Экспорт настроек» выберите, какие группы переносить: папки, паузы, кэш, нормализатор, эффекты, вывод или параметры вкладок.
+• На вкладке «Настройки» кнопки «📂 Загрузить конфиг» и «📤 Экспорт конфига» открывают окна «Импорт настроек» и «Экспорт настроек». В них выберите, какие группы переносить: API и лимиты (без токена), пути к папкам, дерево исходников и зеркальные подпапки, паузы, кэш, нормализатор, эффекты, вывод и теги или параметры вкладок.
 • Профили нормализатора и аудиопрофили можно переносить отдельно из соответствующих менеджеров. Отдельный профиль можно передать другому пользователю, всю библиотеку сохранить в резервной копии.
 • API Token скрыт в настройках. Флажок «Показать» временно открывает его в поле. После импорта и сброса настроек поле снова скрывается. По умолчанию Token не входит в файл переноса; для его включения требуется отдельное разрешение.
 • При отмене или ошибке записи текущие настройки и профили остаются без изменений.
@@ -47808,22 +49611,20 @@ API Token нужен для создания новых речевых фраг�
 • Лимитер общий для прямого и пакетного синтеза в одном запущенном окне. У отдельных экземпляров приложения свои ограничения.
 • Число локальных сборок FFmpeg можно оставить автоматическим или задать собственный предел. Снятый флажок «Параллельно» на вкладке экспорта временно переводит эту операцию в последовательный режим, не меняя сохранённый предел.
 • Сообщения о завершении, остановке и ошибках фоновых задач не блокируют интерфейс: статусы других задач продолжают обновляться, пока сообщение открыто. Завершённая задача освобождает кнопки и останавливает индикатор до его появления. Длинный текст можно прокручивать и копировать. Если редактор или подтверждение блокирует основное окно, уведомление появится после его закрытия; подтверждения запуска, удаления и выхода ожидают ответа пользователя.
-• На macOS уведомления и служебные окна следуют светлому или тёмному оформлению главного окна, в том числе при смене темы, пока они открыты.
+• На macOS уведомления и служебные окна следуют светлому или тёмному оформлению главного окна, в том числе при смене темы, пока они открыты. После закрытия уведомления или системного диалога сохраняется выбранное поле ввода; клик по полю позволяет продолжить редактирование тегов и других настроек.
 • «⏹ Стоп» завершает текущий безопасный этап и останавливает очередь. Остановка проверяется между этапами подготовки текста, во время ожидания повтора сетевого запроса и при длительном кодировании аудио; отменённая сборка сохраняет предыдущий готовый файл. «☠️ Принудительно» сразу передаёт команду остановки; уже выполняющийся API-запрос может завершиться. При включённом кэшировании полученные фрагменты сохраняются с учётом действующих LRU/TTL; при выключенном исправная временная речь остаётся для возобновления в открытом приложении. Сообщения принудительной остановки и закрытия отражают настройки запущенной задачи, даже если настройки в окне уже изменены.
 • При закрытии во время прямого или пакетного синтеза, экспорта, сборки готового аудио или обновления тегов приложение просит подтверждение. Отказ от закрытия оставляет работу запущенной. После подтверждения очередь останавливается, приложение дожидается завершения текущего запроса или обработки аудиофайла и сохраняет настройки и данные проекта. При включённом кэшировании полученные фрагменты сохраняются с учётом действующих LRU/TTL; при выключенном временная речь удаляется после завершения использующих её задач. Готовые аудиофайлы остаются на диске. На macOS это относится и к закрытию окна, и к команде выхода из приложения.
 • При следующем запуске неизменённые успешные выходы пропускаются, если включена соответствующая настройка; при включённом кэшировании сохранённые фрагменты используются для незавершённых результатов без новых запросов на ту же речь, пока они не удалены вручную или ограничениями кэша. Перед закрытием дождитесь завершения импорта, добавления аудиофайлов и операций с кэшем. Пакетную нормализацию можно остановить после текущего файла. Если при выходе не удалось сохранить данные синтеза, статусы обработки, настройки или проект, окно останется открытым: устраните причину ошибки и повторите закрытие.
 • Если сохранение не удалось после обычной остановки синтеза, несохранённые данные остаются в памяти приложения. Восстановите доступ к папке или освободите место на диске; следующий запуск синтеза или повторная попытка выхода повторит запись данных.
 
 📁 12. Работа на разных ОС
-• macOS (.app): рабочие папки находятся в `~/Documents/SileroTTS_Studio/`; доступны горячие клавиши и выбор нескольких строк с `⌘`.
-• Windows и Linux: для копирования, вставки, отмены и выбора всех строк используйте `Ctrl` вместе с русской или английской раскладкой. macOS использует те же действия с `⌘`.
+• macOS (.app): рабочие папки находятся в ~/Documents/SileroTTS_Studio/; доступны горячие клавиши и выбор нескольких строк с ⌘.
+• Windows и Linux: для копирования, вставки, отмены и выбора всех строк используйте Ctrl вместе с русской или английской раскладкой. macOS использует те же действия с ⌘.
 • Пути из системного буфера распознаются автоматически; обычный текст при вставке не изменяется.
-• Portable-режим: при запуске `.py` или portable-бинарника рабочие папки создаются рядом с запущенным файлом.
+• Portable-режим: при запуске .py или portable-бинарника рабочие папки создаются рядом с запущенным файлом.
 • Программа запоминает последние открытые папки для каждого поля и предлагает папку текущего проекта, если поле пустое.
 """
 
-        # Длинный текстовый разделитель не помещается при крупном шрифте.
-        help_text = help_text.replace("=" * 68, "=" * 40)
         self.help_text_widget.insert(tk.END, help_text)
         self.help_text_widget.config(state=tk.DISABLED)
 
@@ -47860,9 +49661,9 @@ API Token нужен для создания новых речевых фраг�
             return {key: TTSApp._source_session_unpack(item) for key, item in value.items()}
         return value
 
-    def _source_session_settings_signature(self, *, legacy_targets=False):
+    def _source_session_settings_signature(self, *, legacy_targets=False, config=None):
         """Учитывает параметры результата без токена, истории окон и лимитера."""
-        config = getattr(self, "config", {})
+        config = getattr(self, "config", {}) if config is None else config
         keys = {
             "speaker", "api_steps_enabled", "api_steps", "cache_include_steps",
             "synthesis_mode", "normalizer_enabled", "normalizer_mode",
@@ -47878,6 +49679,10 @@ API Token нужен для создания новых речевых фраг�
         if legacy_targets:
             keys.update({"synthesis_targets", "source_output_targets"})
         values = {key: config.get(key, DEFAULT_CONFIG.get(key)) for key in sorted(keys)}
+        # Новый флажок в состоянии по умолчанию не меняет старую подпись.
+        # Изменившиеся группы и пути отдельно учитываются в готовности выходов.
+        if _config_bool(config.get("synthesis_m4b_preserve_physical_groups", True), default=True):
+            values.pop("synthesis_m4b_preserve_physical_groups", None)
         # В старых сеансах дополнительная озвучка плюсов всегда включена.
         # Для этого состояния сохраняем прежнюю подпись готовых результатов.
         if not _config_bool(config.get("auto_plus", True), default=True):
@@ -47956,6 +49761,8 @@ API Token нужен для создания новых речевых фраг�
             "completed_m4b": copy.deepcopy(getattr(self, "_source_completed_m4b_targets", {})),
             "runtime_m4b": copy.deepcopy(getattr(self, "_source_runtime_m4b_records", None)),
             "estimates": copy.deepcopy(getattr(self, "_source_plan_estimates", {})),
+            "output_durations": copy.deepcopy(getattr(self, "_source_output_durations", {})),
+            "duration_settings_signature": getattr(self, "_source_duration_config_signature", None),
         })
 
     def _save_source_session(self):
@@ -48100,6 +49907,7 @@ API Token нужен для создания новых речевых фраг�
         self._source_plan_estimates = {
             key: value for key, value in snapshot.get("estimates", {}).items() if key in seen
         }
+        self._refresh_source_duration_column()
         self._source_plan_dirty = bool(snapshot.get("dirty")) or bool(restored_group_count)
         self._source_plan_revision = int(snapshot.get("revision", 0))
         self._source_completed_regular_targets = copy.deepcopy(snapshot.get("completed", {}))
@@ -48114,6 +49922,11 @@ API Token нужен для создания новых речевых фраг�
         if changed:
             self._source_plan_dirty = True
             self._invalidate_source_runtime_m4b_plan()
+        elif (snapshot.get("duration_settings_signature") == self._source_duration_settings_signature()
+                and isinstance(snapshot.get("output_durations"), dict)):
+            # Проверка файлов и повторное чтение изменившихся метаданных идут
+            # после восстановления дерева в отдельном рабочем потоке.
+            self._source_duration_restore_pending = copy.deepcopy(snapshot["output_durations"])
         if self._source_plan_groups:
             self.tree.heading("#0", text="Группа / файл")
         if restored_group_count:
@@ -48152,8 +49965,403 @@ API Token нужен для создания новых речевых фраг�
                 result.extend(self._source_tree_file_ids(child))
         return result
 
+    def _source_duration_settings_signature(self, config=None):
+        """Связывает измерения с настройками речи и текущим набором выходов."""
+        config = getattr(self, "config", {}) if config is None else config
+        payload = (
+            self._source_session_settings_signature(config=config),
+            str(Path(config.get("input_dir") or DEFAULT_INPUT_DIR).expanduser().resolve()),
+            source_synthesis_targets_from_config(config),
+        )
+        return hashlib.sha256(json.dumps(
+            payload, ensure_ascii=False, sort_keys=True, default=str,
+        ).encode("utf-8")).hexdigest()
+
+    def _source_plan_timing_snapshot(self):
+        """Снимает правила подготовки TXT для фонового плана групп."""
+        config = copy.deepcopy(getattr(self, "config", {}))
+        prepared_var = getattr(self, "batch_prepared_text_var", None)
+        try:
+            config["text_is_prepared"] = (
+                bool(prepared_var.get()) if prepared_var is not None else False
+            )
+        except (AttributeError, tk.TclError, TypeError, ValueError):
+            config["text_is_prepared"] = False
+        if _config_bool(config.get("text_is_prepared", False), default=False):
+            # Подготовленный текст обходит и RegEx, и глоссарий, и нормализатор.
+            # Не читаем несвязанный снимок и не инвалидируем кэш при его правке.
+            glossary_data = empty_glossary_data()
+        elif _config_bool(config.get("glossary_enabled", True), default=True):
+            snapshot = getattr(self, "_normalizer_glossary_snapshot", None)
+            glossary_data = (
+                snapshot(True) if callable(snapshot) else empty_glossary_data()
+            )
+        else:
+            glossary_data = empty_glossary_data()
+        return (
+            config,
+            glossary_data,
+            source_duration_estimation_signature(config, glossary_data),
+        )
+
+    def _read_source_duration_statistics(
+        self, path_snapshot, timing_config, timing_glossary, timing_signature,
+        cache, *, cancel_event=None, progress_callback=None,
+    ):
+        """Читает TXT по одному и кэширует только статистику для плана.
+
+        Ключ включает версию файла и правила подготовки. Скорость оценки не
+        участвует в ключе: новые секунды вычисляются из тех же компактных чисел.
+        """
+        counts = {}
+        statistics = {}
+        unreadable = []
+        context = None
+
+        def file_signature(path):
+            info = path.stat()
+            return (
+                str(path), info.st_size, info.st_mtime_ns,
+                info.st_ctime_ns, info.st_ino, info.st_dev,
+            )
+
+        for position, (file_id, path) in enumerate(path_snapshot.items(), 1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Предпросмотр закрыт")
+            try:
+                before = file_signature(path)
+                cached = cache.get(file_id)
+                if (cached is not None and len(cached) >= 4
+                        and cached[0] == before and cached[3] == timing_signature):
+                    count, stats = cached[1], cached[2]
+                else:
+                    # Создание normalizer/glossary требуется только при первом
+                    # промахе. Повторный просмотр неизменной очереди не готовит их.
+                    if context is None:
+                        context = TTSProcessor.normalization_context(
+                            timing_config, timing_glossary,
+                        )
+                    text = path.read_text(encoding="utf-8-sig")
+                    stats = context.estimate_duration_statistics(
+                        text,
+                        cancelled=(cancel_event.is_set if cancel_event is not None else None),
+                    )
+                    count = stats["characters"]
+                    del text
+                    if file_signature(path) != before:
+                        raise OSError("TXT изменился во время чтения")
+                    cache[file_id] = (before, count, stats, timing_signature)
+                counts[file_id] = count
+                statistics[file_id] = stats
+            except (OSError, UnicodeError) as exc:
+                unreadable.append(f"{path.name}: {exc}")
+                cache.pop(file_id, None)
+                counts[file_id] = 0
+                statistics[file_id] = {
+                    "characters": 0, "speech_characters": 0,
+                    "pause_seconds": 0.0, "task_count": 0,
+                }
+            if progress_callback and (position % 100 == 0 or position == len(path_snapshot)):
+                progress_callback(position, len(path_snapshot))
+        return counts, statistics, unreadable
+
+    def _clear_source_output_durations(self, *, preserve_files=False):
+        """Сбрасывает измерения, потерявшие связь с текущим планом."""
+        pending = getattr(self, "_source_duration_restore_cancel", None)
+        if pending is not None:
+            pending.set()
+        self._source_output_durations = {
+            path: value for path, value in getattr(self, "_source_output_durations", {}).items()
+            if preserve_files and value.get("kind") == "file"
+        }
+        self._source_duration_restore_pending = None
+        if hasattr(self, "tree"):
+            self._refresh_source_duration_column()
+
+    def _sync_source_duration_settings(self):
+        """Возвращает оценки после изменения параметров готового аудио."""
+        if (getattr(self, "_source_output_durations", {})
+                and getattr(self, "_source_duration_config_signature", None)
+                != self._source_duration_settings_signature()):
+            self._clear_source_output_durations()
+            self._schedule_source_session_save()
+
+    def _remember_source_output_durations(self, revision, settings_signature, measurements):
+        """Принимает измерения рабочих потоков для актуальной папки и ревизии."""
+        if (revision != getattr(self, "_source_plan_revision", 0)
+                or settings_signature != self._source_duration_settings_signature()):
+            return
+        if getattr(self, "_source_duration_config_signature", None) != settings_signature:
+            self._source_output_durations = {}
+            self._source_duration_measurements_by_members = {}
+            self._source_duration_rows = {}
+            self._source_duration_config_signature = settings_signature
+        measured = getattr(self, "_source_output_durations", {})
+        index = getattr(self, "_source_duration_measurements_by_members", None)
+        if index is None:
+            self._refresh_source_duration_column()
+            index = self._source_duration_measurements_by_members
+        affected = set()
+        for value in measurements:
+            try:
+                members = tuple(str(item) for item in value["file_ids"])
+                path = str(value["path"])
+                if (not members or any(item not in self._source_path_by_id for item in members)
+                        or _finite_nonnegative_float(value.get("seconds"), default=0.0) <= 0
+                        or _source_audio_file_signature(path) != value.get("signature")):
+                    continue
+                previous = measured.get(path)
+                if previous:
+                    index.get(tuple(previous["file_ids"]), {}).pop(path, None)
+                    affected.update(previous["file_ids"])
+                measured[path] = copy.deepcopy(value)
+                index.setdefault(members, {})[path] = measured[path]
+                affected.update(members)
+            except (KeyError, ValueError, TypeError, OSError):
+                continue
+        self._source_output_durations = measured
+        if affected:
+            self._refresh_source_duration_column(affected)
+        # Измерения сохраняются с обычным снимком сеанса при завершении,
+        # остановке или закрытии. На каждый выход отдельно дерево не записываем.
+
+    def _start_source_duration_restore(self):
+        """Проверяет сохранённые измерения в фоне, не запуская синтез."""
+        values = getattr(self, "_source_duration_restore_pending", None)
+        self._source_duration_restore_pending = None
+        if not values:
+            return
+        revision = getattr(self, "_source_plan_revision", 0)
+        signature = self._source_duration_settings_signature()
+        cancelled = threading.Event()
+        self._source_duration_restore_cancel = cancelled
+
+        def restore():
+            batch = []
+            for value in values.values():
+                if cancelled.is_set():
+                    return
+                measured = measure_source_output_duration(value, value)
+                if measured is not None:
+                    batch.append(measured)
+                if len(batch) >= 50:
+                    self._post_to_ui(self._remember_source_output_durations, revision, signature, tuple(batch))
+                    batch.clear()
+            if batch and not cancelled.is_set():
+                self._post_to_ui(self._remember_source_output_durations, revision, signature, tuple(batch))
+
+        worker = threading.Thread(target=restore, name="source-duration-restore", daemon=True)
+        try:
+            worker.start()
+        except RuntimeError:
+            logging.warning("Не удалось проверить длительности готового аудио", exc_info=True)
+
+    def _refresh_source_duration_column(self, items=None):
+        """Показывает фактические длительности и диапазоны, иначе оценки с ≈.
+
+        У группы измеренный итоговый файл имеет приоритет над суммой её глав.
+        Без него фактическая сумма доступна для формата, готового у всех глав.
+        Частичная сумма с ещё не готовыми главами остаётся оценочной.
+        """
+        estimates = getattr(self, "_source_plan_estimates", {})
+        paths = getattr(self, "_source_path_by_id", {})
+        if items is None:
+            self._source_duration_measurements_by_members = {}
+            for path, value in getattr(self, "_source_output_durations", {}).items():
+                if isinstance(value, dict):
+                    self._source_duration_measurements_by_members.setdefault(
+                        tuple(value.get("file_ids", ())), {},
+                    )[path] = value
+            self._source_duration_rows = {}
+        index = getattr(self, "_source_duration_measurements_by_members", {})
+        rows = getattr(self, "_source_duration_rows", {})
+        affected = None
+        if items is not None:
+            affected = set(items)
+            for item in tuple(affected):
+                while self.tree.exists(item):
+                    item = self.tree.parent(item)
+                    if not item or item in affected:
+                        break
+                    affected.add(item)
+
+        def visit(item):
+            if affected is not None and item not in affected and item in rows:
+                cached = rows[item]
+                if all(_source_audio_file_signature(path) == signature for path, signature in cached[5]):
+                    return cached
+            if item in paths:
+                members = (item,)
+                known = item in estimates
+                low = high = _finite_nonnegative_float(estimates.get(item), default=0.0)
+                actual = {}
+                signatures = []
+            else:
+                children = [visit(child) for child in self.tree.get_children(item)]
+                members = tuple(member for child in children for member in child[0])
+                known = bool(members) and all(child[1] for child in children if child[0])
+                low, high = (sum(child[offset] for child in children) for offset in (2, 3))
+                ready = [child[4] for child in children if child[0]]
+                common = set.intersection(*(set(value) for value in ready)) if ready else set()
+                actual = {target: math.fsum(value[target] for value in ready) for target in common}
+                signatures = [entry for child in children for entry in child[5]]
+            for value in index.get(members, {}).values():
+                current_signature = _source_audio_file_signature(value.get("path"))
+                # Даже исчезнувший выход остаётся зависимостью строки: если
+                # тот же файл вернулся, оценка снова сменится на его измерение.
+                signatures.append((value.get("path"), current_signature))
+                if current_signature == value.get("signature"):
+                    seconds = _finite_nonnegative_float(value.get("seconds"), default=0.0)
+                    if seconds > 0:
+                        actual[value.get("target_index", 0)] = seconds
+            if actual:
+                low, high, known = min(actual.values()), max(actual.values()), True
+            label = ""
+            if known and members:
+                label = self.format_duration(low)
+                upper = self.format_duration(high)
+                if upper != label:
+                    label += f"–{upper}"
+                if not actual:
+                    label = "≈ " + label
+            values = tuple(self.tree.item(item, "values") or ())
+            values = (values + ("", ""))[:2] + (label,)
+            if tuple(self.tree.item(item, "values") or ()) != values:
+                self.tree.item(item, values=values)
+            rows[item] = (members, known, low, high, actual, signatures)
+            return rows[item]
+
+        for item in self.tree.get_children(""):
+            if affected is None or item in affected or item not in rows:
+                visit(item)
+        self._source_duration_rows = rows
+
+    def _source_physical_group_records(self):
+        """Снимает верхние физические группы из дерева источников.
+
+        Физические каталоги не записываются в ``_source_plan_groups``: это
+        позволяет отличать их от принятого ручного плана. Для склейки и M4B они
+        задают границы, когда включён режим подпапок. Снимок
+        нужен планировщику, предпросмотру и запуску, чтобы все три пути видели
+        одинаковый порядок TXT.
+        """
+        tree = getattr(self, "tree", None)
+        paths = getattr(self, "_source_path_by_id", {})
+        if tree is None or not paths:
+            return tuple()
+        include_var = getattr(self, "include_subdirs_var", None)
+        try:
+            include_subdirs = (
+                bool(include_var.get())
+                if include_var is not None
+                else _config_bool(
+                    getattr(self, "config", {}).get("include_subdirs", False),
+                    default=False,
+                )
+            )
+        except (AttributeError, tk.TclError, TypeError, ValueError):
+            include_subdirs = False
+        if not include_subdirs:
+            return tuple()
+        try:
+            roots = tuple(tree.get_children(""))
+        except (AttributeError, tk.TclError):
+            return tuple()
+        records = []
+        for item_id in roots:
+            if item_id in paths:
+                records.append({
+                    "id": str(item_id),
+                    "file_ids": (str(item_id),),
+                    "name": "",
+                    "name_template": None,
+                    "metadata_overrides": {},
+                    "physical": False,
+                })
+                continue
+            members = tuple(str(value) for value in self._source_tree_file_ids(item_id))
+            if not members:
+                continue
+            try:
+                name = str(tree.item(item_id, "text") or "").strip()
+            except (AttributeError, tk.TclError, TypeError, ValueError):
+                name = ""
+            if not name:
+                name = Path(str(item_id).split(":", 1)[-1]).name
+            records.append({
+                "id": str(item_id),
+                "file_ids": members,
+                "name": name,
+                "name_template": None,
+                "metadata_overrides": {},
+                "physical": True,
+            })
+        ordered = tuple(str(value) for value in self._source_tree_file_ids())
+        if tuple(file_id for record in records for file_id in record["file_ids"]) != ordered:
+            return tuple()
+        # Без физических каталогов очередь остаётся одной книгой.
+        if not any(record.get("physical") for record in records):
+            return tuple()
+        return tuple(records)
+
+    def _source_planning_group_records(self, *, preserve_physical=None):
+        """Возвращает базовые группы для склейки, M4B и предпросмотра.
+
+        Принятый виртуальный план имеет приоритет. Новые TXT и папки дополняют
+        его в текущем порядке дерева. При отсутствии плана настройка
+        ``synthesis_m4b_preserve_physical_groups`` сохраняет корневые подпапки;
+        пустой снимок обозначает обычную плоскую очередь для планировщика.
+        """
+        ordered = tuple(str(value) for value in self._source_tree_file_ids())
+        if not ordered:
+            return tuple()
+        plan_groups = getattr(self, "_source_plan_groups", {})
+        if plan_groups:
+            try:
+                roots = tuple(self.tree.get_children(""))
+            except (AttributeError, tk.TclError):
+                roots = tuple()
+            physical = {
+                record["id"]: record for record in self._source_physical_group_records()
+            }
+            records = []
+            estimates = getattr(self, "_source_plan_estimates", {})
+            for group_id in roots or tuple(plan_groups):
+                if isinstance(plan_groups.get(group_id), dict):
+                    record = copy.deepcopy(plan_groups[group_id])
+                    members = tuple(self._source_tree_file_ids(group_id)) if roots else tuple(record.get("file_ids", ()))
+                else:
+                    members = ((str(group_id),) if group_id in getattr(self, "_source_path_by_id", {})
+                               else tuple(self._source_tree_file_ids(group_id)))
+                    record = copy.deepcopy(physical.get(group_id, {
+                        "name": "", "name_template": None, "metadata_overrides": {},
+                    }))
+                if members:
+                    record.update(
+                        id=str(group_id), file_ids=members,
+                        estimated_durations={file_id: estimates[file_id] for file_id in members if file_id in estimates},
+                    )
+                    records.append(record)
+            return tuple(records)
+        if preserve_physical is None:
+            preserve_physical = _config_bool(
+                getattr(self, "config", {}).get(
+                    "synthesis_m4b_preserve_physical_groups", True
+                ),
+                default=True,
+            )
+        if preserve_physical:
+            physical = self._source_physical_group_records()
+            if physical:
+                return physical
+        return tuple()
+
     def _toggle_source_tree_mode(self):
+        """Сохраняет режим подпапок и обновляет очередь, сохраняя ручные группы."""
         if getattr(self, "_source_plan_running", False):
+            self.include_subdirs_var.set(
+                _config_bool(self.config.get("include_subdirs", False))
+            )
             return
         enabled = bool(self.include_subdirs_var.get())
         if not enabled and any(
@@ -48205,6 +50413,7 @@ API Token нужен для создания новых речевых фраг�
 
     def _invalidate_source_runtime_m4b_plan(self, *, preserve_completed=False):
         """Сбрасывает принятые границы; готовые результаты можно сверить с новым планом."""
+        self._clear_source_output_durations(preserve_files=preserve_completed)
         if preserve_completed:
             self._check_source_session_changes()
             completed = getattr(self, "_source_completed_m4b_targets", {})
@@ -48291,7 +50500,8 @@ API Token нужен для создания новых речевых фраг�
         """Сравнивает результат без адреса строки и служебных сведений плана."""
         value = copy.deepcopy(record)
         for key in ("target_index", "item_id", "estimated_duration", "timecode_path",
-                    "name_template", "source_template_owned", "template_context"):
+                    "name_template", "source_template_owned", "template_context",
+                    "physical_group_id", "physical_group_name", "plan_origin_id", "plan_origin_name"):
             value.pop(key, None)
         if isinstance(value.get("target"), dict):
             value["target"].pop("timecodes", None)
@@ -48427,6 +50637,9 @@ API Token нужен для создания новых речевых фраг�
                         members: {
                             "name": str(record.get("group_name") or "").strip(),
                             "name_template": record.get("name_template"),
+                            **{key: str(record[key])
+                               for key in ("physical_group_id", "physical_group_name", "plan_origin_id", "plan_origin_name")
+                               if record.get(key)},
                             "metadata_overrides": merge_metadata_overrides(
                                 record.get("metadata_overrides", {})
                             ),
@@ -48477,6 +50690,9 @@ API Token нужен для создания новых речевых фраг�
         completed_m4b = copy.deepcopy(
             getattr(self, "_source_completed_m4b_targets", {})
         )
+        measured_outputs = tuple(copy.deepcopy(
+            getattr(self, "_source_output_durations", {})
+        ).values())
         self._finish_m4b_source_plan(
             first_partition,
             dict(pending.get("durations") or {}),
@@ -48495,6 +50711,10 @@ API Token нужен для создания новых речевых фраг�
         self._source_completed_m4b_targets = completed_m4b
         self._source_plan_dirty = False
         self._remember_source_runtime_m4b_records(records)
+        self._remember_source_output_durations(
+            getattr(self, "_source_plan_revision", 0),
+            self._source_duration_settings_signature(), measured_outputs,
+        )
         return True
 
     @staticmethod
@@ -48735,14 +50955,14 @@ API Token нужен для создания новых речевых фраг�
             return tuple()
         plan_groups = getattr(self, "_source_plan_groups", {})
         if not plan_groups:
-            return (ordered,)
+            groups = tuple(
+                tuple(record["file_ids"])
+                for record in self._source_planning_group_records()
+            )
+            return groups or (ordered,)
         groups = []
         for item_id in self.tree.get_children(""):
-            if item_id in plan_groups:
-                members = tuple(self._source_tree_file_ids(item_id))
-                if members:
-                    groups.append(members)
-            elif item_id in getattr(self, "_source_path_by_id", {}):
+            if item_id in getattr(self, "_source_path_by_id", {}):
                 groups.append((item_id,))
             else:
                 members = tuple(self._source_tree_file_ids(item_id))
@@ -48767,11 +50987,23 @@ API Token нужен для создания новых речевых фраг�
             if file_id in selected
         )
 
-    def _apply_manual_source_m4b_groups(self, groups):
+    def _apply_manual_source_m4b_groups(self, groups, *, overrides=None):
         """Атомарно перерисовывает виртуальные части без изменения файлов."""
+        base_records = self._source_planning_group_records(
+            preserve_physical=True
+        )
         group_overrides = source_group_rebuild_overrides(
             getattr(self, "_source_plan_groups", {})
         )
+        physical_overrides = source_group_boundary_overrides(
+            base_records,
+            groups,
+        )
+        for members, override in physical_overrides.items():
+            group_overrides[members] = dict(
+                override, **group_overrides.get(members, {})
+            )
+        group_overrides.update(copy.deepcopy(overrides or {}))
         estimates = {
             file_id: value
             for file_id, value in getattr(
@@ -49175,6 +51407,123 @@ API Token нужен для создания новых речевых фраг�
             return
         self._apply_manual_source_m4b_groups(planned)
 
+    def _open_source_plan_draft_editor(self, records, estimates, paths, template, book_name, on_accept, *, owner, metadata_config=None):
+        """Редактирует границы черновика; до подтверждения дерево не меняется."""
+        draft = {"records": tuple(copy.deepcopy(records))}
+
+        def preview_data():
+            current = draft["records"]
+            data = source_group_plan_preview_data(
+                tuple(tuple(record["file_ids"]) for record in current), paths, estimates,
+                book_name=book_name, group_overrides=source_group_rebuild_overrides(current),
+            )
+            data["metadata_config"] = copy.deepcopy(metadata_config or {})
+            data["preview_notice"] = (
+                "Длительности оценены по подготовленным символам и заданным "
+                "явным паузам. Соседние части можно "
+                "объединить, в том числе сверх заданных лимитов. «Использовать "
+                "план» сохранит черновик; дерево изменится после «Подготовить»."
+            )
+            return data
+
+        def merge(indexes, update, window):
+            def apply(merged):
+                draft["records"] = merged
+                update(preview_data())
+                return True
+
+            self._open_source_group_merge_dialog(draft["records"], indexes, apply, owner=window)
+
+        return self._open_template_full_preview(
+            "source_group", template, preview_data(), owner=owner,
+            plan_editor={"merge": merge, "accept": lambda: on_accept(draft["records"])},
+        )
+
+    def _open_source_group_merge_dialog(self, records, selected_indexes, on_apply, *, owner=None):
+        """Выбирает имя и источник локальных тегов перед слиянием частей."""
+        records = tuple(copy.deepcopy(records))
+        indexes = tuple(sorted(set(selected_indexes)))
+        try:
+            merge_source_group_records(records, indexes)
+        except ValueError as exc:
+            self._show_warning("Части книги", str(exc), parent=owner or self.root)
+            return
+        owner = owner or self.root
+        previous_grab = owner.grab_current()
+        dialog = tk.Toplevel(owner)
+        dialog.withdraw()
+        dialog.title("Объединение частей")
+        dialog.transient(owner)
+        dialog.grab_set()
+        body = ttk.Frame(dialog, padding=14)
+        body.pack(fill=tk.BOTH, expand=True)
+        body.columnconfigure(1, weight=1)
+        names = tuple(str(records[index].get("name") or f"Часть {index + 1}") for index in indexes)
+        name_var = tk.StringVar(dialog, value=names[0])
+        ttk.Label(body, text="Имя объединённой части:").grid(row=0, column=0, sticky=tk.W, padx=(0, 8))
+        name_entry = ttk.Combobox(body, textvariable=name_var, values=tuple(dict.fromkeys(names)), width=38)
+        name_entry.grid(row=0, column=1, sticky=tk.EW)
+        ttk.Label(
+            body, text="Можно выбрать имя одной из частей или ввести своё. Порядок TXT сохраняется.",
+            wraplength=560, justify=tk.LEFT,
+        ).grid(row=1, column=0, columnspan=2, sticky=tk.W, pady=(8, 6))
+        metadata = [_source_group_local_metadata(records[index]) for index in indexes]
+        tag_owner = None
+        if any(value != metadata[0] for value in metadata[1:]):
+            ttk.Label(body, text="Локальные теги взять из:").grid(row=2, column=0, sticky=tk.W, padx=(0, 8))
+            tag_owner = ttk.Combobox(
+                body, values=tuple(f"{index + 1}. {name}" for index, name in zip(indexes, names)),
+                state="readonly", width=38,
+            )
+            tag_owner.current(0)
+            tag_owner.grid(row=2, column=1, sticky=tk.EW)
+        durations = [
+            sum(_finite_nonnegative_float(records[index]["estimated_durations"].get(file_id), default=0.0)
+                for file_id in records[index]["file_ids"])
+            if "estimated_durations" in records[index]
+            else records[index].get("estimated_duration")
+            for index in indexes
+        ]
+        durations_known = all(
+            all(file_id in records[index]["estimated_durations"] for file_id in records[index]["file_ids"])
+            if "estimated_durations" in records[index] else durations[position] is not None
+            for position, index in enumerate(indexes)
+        )
+        if durations_known:
+            estimate = sum(_finite_nonnegative_float(value, default=0.0) for value in durations)
+            ttk.Label(body, text=f"После объединения: ≈ {estimate / 60.0:.1f} мин").grid(
+                row=3, column=0, columnspan=2, sticky=tk.W, pady=(8, 0),
+            )
+
+        def close():
+            self._close_popup_safely(dialog)
+            try:
+                if previous_grab is not None and previous_grab.winfo_exists():
+                    previous_grab.grab_set()
+            except tk.TclError:
+                pass
+
+        def apply():
+            name = name_var.get().strip()
+            if not name or any(ord(char) < 32 for char in name):
+                self._show_error("Имя части", "Введите непустое имя без управляющих символов.", parent=dialog)
+                return
+            metadata_index = indexes[tag_owner.current()] if tag_owner is not None else indexes[0]
+            merged = merge_source_group_records(records, indexes, name=name, metadata_index=metadata_index)
+            if on_apply(merged) is not False:
+                close()
+
+        footer = ttk.Frame(body)
+        footer.grid(row=4, column=0, columnspan=2, sticky=tk.EW, pady=(12, 0))
+        ttk.Button(footer, text="Объединить", command=apply).pack(side=tk.RIGHT)
+        ttk.Button(footer, text="Отмена", command=close).pack(side=tk.RIGHT, padx=(0, 6))
+        dialog.bind("<Escape>", lambda _event: close())
+        dialog.bind("<Return>", lambda _event: apply())
+        dialog.protocol("WM_DELETE_WINDOW", close)
+        self._center_popup(dialog, 620, 245, fit_screen=True, owner=owner)
+        name_entry.focus_set()
+        return dialog
+
     def merge_selected_source_groups(self):
         """Объединяет соседние выбранные виртуальные группы TXT."""
         if self._source_plan_actions_blocked():
@@ -49183,10 +51532,9 @@ API Token нужен для создания новых речевых фраг�
         if not plan_groups:
             self._show_info(
                 "Части книги",
-                "План ещё не разделён: все TXT сейчас образуют одну книгу. "
-                "Подпапки являются только физической структурой. Сначала "
-                "выделите соседние TXT и нажмите «Выделенное в часть», "
-                "после чего соседние виртуальные части можно объединять.",
+                "Виртуальный план ещё не создан. Выделите соседние TXT и нажмите "
+                "«Выделенное в часть», чтобы создать виртуальные границы, "
+                "после чего соседние части можно объединять.",
             )
             return
         # Выбор TXT, вложенного на несколько уровней ниже виртуальной части, должен
@@ -49220,7 +51568,28 @@ API Token нужен для создания новых речевых фраг�
         except ValueError as exc:
             self._show_warning("Части книги", str(exc))
             return
-        self._apply_manual_source_m4b_groups(planned)
+        by_members = {
+            tuple(record["file_ids"]): record
+            for record in self._source_planning_group_records(preserve_physical=True)
+        }
+        records = tuple(
+            by_members.get(tuple(members), {
+                "file_ids": tuple(members), "name": f"Часть {index + 1}",
+            })
+            for index, members in enumerate(groups)
+        )
+
+        def apply_merged(merged_records):
+            if self._current_source_m4b_groups() != groups:
+                self._show_warning("План изменился", "Повторите выбор частей для объединения.")
+                return False
+            self._apply_manual_source_m4b_groups(
+                tuple(tuple(record["file_ids"]) for record in merged_records),
+                overrides=source_group_rebuild_overrides(merged_records),
+            )
+            return True
+
+        self._open_source_group_merge_dialog(records, selected_indexes, apply_merged)
 
     def reset_source_m4b_groups(self):
         """По подтверждению заменяет сохранённое разбиение структурой папки."""
@@ -49285,8 +51654,9 @@ API Token нужен для создания новых речевых фраг�
         """Готовит виртуальные группы TXT для целевых файлов до синтеза.
 
         Фактическая длительность аудио до обращения к API неизвестна. Поэтому
-        фоновый обработчик читает исходные TXT и строит оценочный план по символам,
-        не изменяя файлы или живые настройки. После проверки результата главный
+        фоновый обработчик читает исходные TXT и строит оценочный план по
+        подготовленным символам и заданным явным паузам, не изменяя файлы или
+        живые настройки. После проверки результата главный
         поток публикует группы, выбранные шаблоны и лимит переразбиения. Листья
         сохраняют свои ID, так что пакетный запуск обрабатывает их ровно один раз.
         """
@@ -49309,7 +51679,12 @@ API Token нужен для создания новых речевых фраг�
             icon="warning",
         ):
             return
-
+        preserve_physical_groups = _config_bool(
+            getattr(self, "config", {}).get(
+                "synthesis_m4b_preserve_physical_groups", True
+            ),
+            default=True,
+        )
         dialog = tk.Toplevel(self.root)
         dialog.withdraw()
         dialog.title("Подготовка плана групп")
@@ -49322,11 +51697,27 @@ API Token нужен для создания новых речевых фраг�
                 dialog,
                 (
                     "Группы используются всеми целями с режимом «Один файл». "
-                    "План строится до синтеза по оценке длительности в "
-                    "символах в минуту. Независимый лимит символов делит "
+                    "План строится до синтеза по оценке длительности речи в "
+                    "символах в минуту и заданным паузам. RegEx, глоссарий, "
+                    "нормализатор и режим синтеза учитываются теми же правилами, "
+                    "что и при озвучке; при «Текст уже подготовлен» эти стадии "
+                    "обходятся. Независимый лимит символов делит "
                     "только между целыми TXT; для деления только по нему "
                     "задайте лимит минут 0. Фактическая длительность после "
-                    "озвучки может отличаться. Пустой шаблон имени означает "
+                    "озвучки может отличаться. При сохранении физических "
+                    "подпапок лимиты применяются отдельно внутри каждого "
+                    "тома, поэтому «Том 01» получает «Том 01-1», «Том 01-2». "
+                    "Разрядность суффикса зависит от числа частей тома: "
+                    "для десяти частей это 01…10. "
+                    "Эти части наследуют имя тома; шаблон именует новые группы "
+                    "без сохранённого имени. Снимите флажок, чтобы построить "
+                    "новый план по всей очереди. Предпросмотр показывает части "
+                    "и оценочные длительности до изменения дерева. Соседние "
+                    "части можно объединить в черновике. «Использовать план» "
+                    "сохраняет его в форме, а «Подготовить» применяет к дереву. "
+                    "По умолчанию повторный расчёт начинается с исходных томов. "
+                    "Выберите «Текущие части», чтобы делить уже созданные части. "
+                    "Пустой шаблон имени означает "
                     "только название книги без диапазона. Для M4B альбом "
                     "задаётся одним шаблоном для всех частей, чтобы плееры "
                     "видели их как одну книгу. Для имени доступны {book}, {name}, "
@@ -49359,6 +51750,8 @@ API Token нужен для создания новых речевых фраг�
         chars_var = tk.IntVar(value=900)
         max_chars_var = tk.IntVar(value=0)
         chapters_var = tk.IntVar(value=0)
+        preserve_groups_var = tk.BooleanVar(value=preserve_physical_groups)
+        basis_var = tk.StringVar(value="Исходные тома")
         template_var = tk.StringVar(
             value=self._current_source_m4b_template()
         )
@@ -49398,6 +51791,24 @@ API Token нужен для создания новых речевых фраг�
         ttk.Entry(form, textvariable=max_chars_var, width=10).grid(
             row=3, column=1, sticky=tk.W, pady=3
         )
+        ttk.Checkbutton(
+            form,
+            text="Сохранять границы физических подпапок при разбиении",
+            variable=preserve_groups_var,
+        ).grid(row=7, column=0, columnspan=2, sticky=tk.W, pady=(8, 0))
+        ttk.Label(form, text="Основа повторного разбиения:").grid(row=8, column=0, sticky=tk.W, pady=3)
+        basis_combo = ttk.Combobox(
+            form, textvariable=basis_var, values=("Исходные тома", "Текущие части"),
+            state="readonly", width=24,
+        )
+        basis_combo.grid(row=8, column=1, sticky=tk.W, pady=3)
+        preserve_groups_var.trace_add(
+            "write", lambda *_args: basis_combo.configure(
+                state="readonly" if preserve_groups_var.get() else tk.DISABLED
+            ),
+        )
+        if not preserve_physical_groups:
+            basis_combo.configure(state=tk.DISABLED)
         ttk.Label(form, text="Шаблон имени группы:").grid(
             row=4, column=0, sticky=tk.W, pady=3
         )
@@ -49415,15 +51826,7 @@ API Token нужен для создания новых речевых фраг�
         ttk.Button(
             plan_name_template_row,
             text="Помощник…",
-            command=lambda: self._open_template_helper(
-                template_var,
-                "source_group",
-                owner=dialog,
-                target_entry=plan_name_template_entry,
-                title="Помощник имени группы",
-                preview_data=self._template_helper_source_preview_data(),
-                preview_data_provider=self._template_helper_source_preview_data,
-            ),
+            command=lambda: preview_plan("source_group"),
         ).grid(row=0, column=1, padx=(6, 0))
         source_template_hint_shell, _source_template_hint_body, _source_template_hint_toggle = (
             self._make_collapsible_hint(
@@ -49477,29 +51880,280 @@ API Token нужен для создания новых речевых фраг�
         ttk.Button(
             plan_album_template_row,
             text="Помощник…",
-            command=lambda: self._open_template_helper(
-                album_template_var,
-                "m4b_album",
-                owner=dialog,
-                target_entry=plan_album_template_entry,
-                title="Помощник альбома M4B",
-                preview_data=self._template_helper_source_preview_data(),
-                preview_data_provider=self._template_helper_source_preview_data,
-            ),
+            command=lambda: preview_plan("m4b_album"),
         ).grid(row=0, column=1, padx=(6, 0))
 
+        preview_status = ttk.Label(
+            dialog, text="Предпросмотр читает TXT в фоне и не меняет очередь.",
+            wraplength=580, justify=tk.LEFT,
+        )
+        preview_status.pack(fill=tk.X, padx=16, pady=(8, 0))
+
         button_row = ttk.Frame(dialog)
-        button_row.pack(fill=tk.X, padx=16, pady=(10, 12))
+        # Сначала резервируем место действиям: длинный статус или малая
+        # высота окна не должны вытеснять «Подготовить» и «Отмена».
+        button_row.pack(side=tk.BOTTOM, fill=tk.X, padx=16, pady=(10, 12), before=plan_hint_shell)
+
+        preview_state = {"busy": False, "closed": False, "cancel": None, "counts": {}, "draft": None}
+
+        def timing_snapshot():
+            """Снимает правила подготовки для фонового разбора TXT."""
+            return self._source_plan_timing_snapshot()
+
+        def fit_plan_dialog_to_content():
+            """Увеличивает высоту для многострочного статуса в пределах экрана."""
+            dialog.update_idletasks()
+            screen_height = dialog.winfo_screenheight()
+            target_height = min(dialog.winfo_reqheight(), max(400, screen_height - 80))
+            if target_height > dialog.winfo_height():
+                y = min(dialog.winfo_y(), max(0, screen_height - target_height - 40))
+                dialog.geometry(
+                    f"{dialog.winfo_width()}x{target_height}"
+                    f"+{max(0, dialog.winfo_x())}+{max(0, y)}"
+                )
 
         def close_dialog():
+            preview_state["closed"] = True
+            if preview_state["cancel"] is not None:
+                preview_state["cancel"].set()
             self._close_popup_safely(dialog)
 
+        def read_character_counts(
+            path_snapshot, timing_config, timing_glossary, timing_signature,
+            cancel_event=None, progress_callback=None,
+        ):
+            return self._read_source_duration_statistics(
+                path_snapshot, timing_config, timing_glossary, timing_signature,
+                preview_state["counts"], cancel_event=cancel_event,
+                progress_callback=progress_callback,
+            )
+
+        def planning_bases(preserve, split_current):
+            current = (
+                self._source_planning_group_records(preserve_physical=True)
+                if preserve else ()
+            )
+            return source_group_replanning_records(
+                current, split_current=split_current,
+            ) or ({"file_ids": file_ids},)
+
+        def calculate_parts(
+            path_snapshot, bases, options, draft, timing_config,
+            timing_glossary, timing_signature, cancel_event=None,
+            progress_callback=None,
+        ):
+            minutes, rate, chapter_limit, character_limit, _preserve, _split_current = options
+            counts, statistics, unreadable = read_character_counts(
+                path_snapshot, timing_config, timing_glossary, timing_signature,
+                cancel_event, progress_callback,
+            )
+            estimates = {
+                file_id: (
+                    _finite_nonnegative_float(
+                        statistics[file_id].get("speech_characters"), default=0.0
+                    ) / rate * 60.0
+                    + _finite_nonnegative_float(
+                        statistics[file_id].get("pause_seconds"), default=0.0
+                    )
+                )
+                for file_id in counts
+            }
+            signatures = tuple(
+                (file_id, preview_state["counts"].get(file_id, (None,))[0])
+                for file_id in path_snapshot
+            )
+            if (draft is not None and draft["options"] == options
+                    and draft.get("timing_signature") == timing_signature):
+                if unreadable or draft["signatures"] != signatures:
+                    raise ValueError("TXT изменились после правки плана. Откройте предпросмотр заново.")
+                records = copy.deepcopy(draft["records"])
+                groups = tuple(tuple(record["file_ids"]) for record in records)
+                if tuple(file_id for group in groups for file_id in group) != file_ids:
+                    raise ValueError("Состав черновика изменился. Откройте предпросмотр заново.")
+                overrides = source_group_rebuild_overrides(records)
+            else:
+                records = split_estimated_source_group_records(
+                    bases, estimates, minutes * 60.0, chapter_limit,
+                    char_counts=counts, max_chars=character_limit,
+                )
+                groups = tuple(tuple(record["file_ids"]) for record in records)
+                overrides = source_group_boundary_overrides(bases, groups)
+            return groups, estimates, overrides, records, unreadable, signatures
+
+        def preview_plan(helper_kind=None):
+            if preview_state["busy"] or preview_state["closed"]:
+                return
+            try:
+                minutes = float(duration_var.get())
+                rate = float(chars_var.get())
+                chapter_limit = int(chapters_var.get())
+                character_limit = int(max_chars_var.get())
+                preserve = bool(preserve_groups_var.get())
+                split_current = basis_var.get() == "Текущие части"
+                options = (minutes, rate, chapter_limit, character_limit, preserve, split_current)
+                if (not math.isfinite(minutes) or minutes < 0
+                        or not math.isfinite(rate) or rate <= 0
+                        or chapter_limit < 0 or character_limit < 0):
+                    raise ValueError("Проверьте длительность, скорость и лимиты TXT и символов.")
+                template = str(template_var.get() or "").strip()
+                validate_filename_template(template, SOURCE_M4B_TEMPLATE_FIELDS)
+                bases = planning_bases(preserve, split_current)
+                draft = copy.deepcopy(preview_state["draft"])
+                path_snapshot = {
+                    file_id: Path(self._source_path_by_id[file_id])
+                    for file_id in file_ids
+                }
+                timing_config, timing_glossary, timing_signature = timing_snapshot()
+                book_name = resolve_source_book_name(self.config)
+                metadata_config = {
+                    key: copy.deepcopy(value) for key, value in self.config.items()
+                    if key.startswith("tag_") or key in {
+                        "apply_output_tags", "source_book_name",
+                        "source_m4b_album_template", "synthesis_m4b_album_template",
+                    }
+                }
+            except (ValueError, KeyError, TypeError, tk.TclError) as exc:
+                preview_status.configure(text=str(exc))
+                fit_plan_dialog_to_content()
+                return
+            preview_state["busy"] = True
+            preview_state["cancel"] = threading.Event()
+            cancel_event = preview_state["cancel"]
+            preview_status.configure(text="Чтение TXT и расчёт оценочных частей…")
+            prepare_button.configure(state=tk.DISABLED)
+            preview_button.configure(state=tk.DISABLED)
+
+            def progress(done, total):
+                if not preview_state["closed"]:
+                    preview_status.configure(text=f"Чтение TXT: {done}/{total}…")
+
+            def publish(data, unreadable, error):
+                preview_state["busy"] = False
+                if preview_state["closed"]:
+                    return
+                prepare_button.configure(state=tk.NORMAL)
+                preview_button.configure(state=tk.NORMAL)
+                if error is not None:
+                    preview_state["draft"] = None
+                    preview_status.configure(text=f"Предпросмотр недоступен: {error}")
+                    fit_plan_dialog_to_content()
+                    return
+                if (tuple(self._source_tree_file_ids()) != file_ids
+                        or any(Path(self._source_path_by_id.get(file_id, "")) != path
+                               for file_id, path in path_snapshot.items())):
+                    preview_status.configure(text="Список TXT изменился. Откройте план заново.")
+                    fit_plan_dialog_to_content()
+                    return
+                try:
+                    options_unchanged = (
+                        float(duration_var.get()) == minutes
+                        and float(chars_var.get()) == rate
+                        and int(chapters_var.get()) == chapter_limit
+                        and int(max_chars_var.get()) == character_limit
+                        and bool(preserve_groups_var.get()) == preserve
+                        and (basis_var.get() == "Текущие части") == split_current
+                        and str(template_var.get() or "").strip() == template
+                    )
+                except (tk.TclError, TypeError, ValueError, OverflowError):
+                    options_unchanged = False
+                try:
+                    current_timing_signature = timing_snapshot()[2]
+                except (OSError, TypeError, ValueError, json.JSONDecodeError):
+                    current_timing_signature = None
+                if not options_unchanged:
+                    preview_status.configure(text="Параметры изменились. Откройте предпросмотр ещё раз.")
+                    fit_plan_dialog_to_content()
+                    return
+                if current_timing_signature != timing_signature:
+                    preview_status.configure(
+                        text="Настройки подготовки текста изменились. Откройте предпросмотр ещё раз."
+                    )
+                    fit_plan_dialog_to_content()
+                    return
+                if unreadable:
+                    data["preview_notice"] += (
+                        f" Не прочитано TXT: {len(unreadable)}; их оценка равна нулю."
+                    )
+                data["metadata_config"] = metadata_config
+                preview_status.configure(text=data["preview_notice"])
+                fit_plan_dialog_to_content()
+                if helper_kind is None:
+                    def accept_draft(records):
+                        preview_state["draft"] = {
+                            "records": copy.deepcopy(records), "options": options,
+                            "signatures": data["file_signatures"],
+                            "timing_signature": data["timing_signature"],
+                        }
+                        preview_status.configure(
+                            text=f"Черновик: {len(records)} частей. Нажмите «Подготовить», чтобы применить его к дереву.",
+                        )
+                        fit_plan_dialog_to_content()
+                        return True
+
+                    self._open_source_plan_draft_editor(
+                        data["plan_records"], data["estimates"], path_snapshot,
+                        template, book_name, accept_draft, owner=dialog,
+                        metadata_config=metadata_config,
+                    )
+                else:
+                    is_album = helper_kind == "m4b_album"
+                    self._open_template_helper(
+                        album_template_var if is_album else template_var,
+                        helper_kind, owner=dialog,
+                        target_entry=(plan_album_template_entry if is_album
+                                      else plan_name_template_entry),
+                        title="Помощник альбома M4B" if is_album else "Помощник имени группы",
+                        preview_data=data,
+                    )
+
+            def worker():
+                try:
+                    groups, estimates, overrides, parts, unreadable, signatures = calculate_parts(
+                        path_snapshot, bases, options, draft,
+                        timing_config, timing_glossary, timing_signature,
+                        cancel_event,
+                        progress_callback=lambda done, total: self._post_to_ui(progress, done, total),
+                    )
+                    data = source_group_plan_preview_data(
+                        groups, path_snapshot, estimates, book_name=book_name,
+                        group_overrides=overrides,
+                    )
+                    names = render_template_helper_preview("source_group", template, preview_data=data, limit=None)
+                    records = []
+                    for index, (part, name) in enumerate(zip(parts, names)):
+                        record = dict(copy.deepcopy(part), **overrides.get(tuple(part["file_ids"]), {}))
+                        record.update(
+                            id=f"draft:{index}", name=name,
+                            name_template=overrides.get(tuple(part["file_ids"]), {}).get(
+                                "name_template", template or SOURCE_M4B_NO_RANGE_TEMPLATE
+                            ),
+                            estimated_durations={file_id: estimates[file_id] for file_id in part["file_ids"]},
+                        )
+                        records.append(record)
+                    data.update(
+                        plan_records=tuple(records), estimates=estimates,
+                        file_signatures=signatures,
+                        timing_signature=timing_signature,
+                    )
+                    self._post_to_ui(publish, data, unreadable, None)
+                except Exception as exc:
+                    self._post_to_ui(publish, None, (), str(exc))
+
+            try:
+                threading.Thread(target=worker, name="source-plan-preview", daemon=True).start()
+            except Exception as exc:
+                publish(None, (), str(exc))
+
         def start_plan():
+            if preview_state["busy"]:
+                return
             try:
                 duration_minutes = float(duration_var.get())
                 chars_per_minute = float(chars_var.get())
                 max_characters = int(max_chars_var.get())
                 max_chapters = int(chapters_var.get())
+                preserve_physical = bool(preserve_groups_var.get())
+                split_current = basis_var.get() == "Текущие части"
             except (tk.TclError, TypeError, ValueError):
                 self._show_error(
                     "Некорректные параметры",
@@ -49544,6 +52198,25 @@ API Token нужен для создания новых речевых фраг�
                     "Некорректный шаблон альбома", str(exc), parent=dialog
                 )
                 return
+            try:
+                base_group_records = planning_bases(preserve_physical, split_current)
+            except ValueError as exc:
+                self._show_error("Основа разбиения", str(exc), parent=dialog)
+                return
+            try:
+                timing_config, timing_glossary, timing_signature = timing_snapshot()
+            except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+                self._show_error(
+                    "Подготовка текста",
+                    f"Не удалось прочитать настройки глоссария и нормализации:\n{exc}",
+                    parent=dialog,
+                )
+                return
+            options = (
+                duration_minutes, chars_per_minute, max_chapters,
+                max_characters, preserve_physical, split_current,
+            )
+            draft = copy.deepcopy(preview_state["draft"])
             close_dialog()
             self._source_plan_running = True
             self._set_status_label(
@@ -49607,31 +52280,14 @@ API Token нужен для создания новых речевых фраг�
                 "input_dir": snapshot_root,
                 "paths": snapshot_paths,
                 "file_ids": tuple(str(file_id) for file_id in file_ids),
+                "timing_signature": timing_signature,
             }
 
             def worker():
-                estimates = {}
-                character_counts = {}
-                unreadable = []
                 try:
-                    for file_id in file_ids:
-                        path = path_snapshot[file_id]
-                        try:
-                            text = path.read_text(encoding="utf-8-sig")
-                        except (OSError, UnicodeError) as exc:
-                            unreadable.append(f"{path.name}: {exc}")
-                            text = ""
-                        character_counts[file_id] = source_text_character_count(text)
-                        estimates[file_id] = estimate_text_duration_seconds(
-                            text, chars_per_minute
-                        )
-                    groups = split_estimated_source_file_ids(
-                        file_ids,
-                        estimates,
-                        duration_minutes * 60.0,
-                        max_chapters,
-                        char_counts=character_counts,
-                        max_chars=max_characters,
+                    groups, estimates, group_overrides, _records, unreadable, _signatures = calculate_parts(
+                        path_snapshot, base_group_records, options, draft,
+                        timing_config, timing_glossary, timing_signature,
                     )
                     self._post_to_ui(
                         self._finish_m4b_source_plan,
@@ -49642,6 +52298,8 @@ API Token нужен для создания новых речевых фраг�
                         unreadable,
                         album_template,
                         reflow_minutes=duration_minutes,
+                        group_overrides=group_overrides,
+                        preserve_physical_groups=preserve_physical,
                     )
                 except Exception as exc:
                     logging.exception("Не удалось подготовить план групп")
@@ -49658,7 +52316,12 @@ API Token нужен для создания новых речевых фраг�
         ttk.Button(button_row, text="Отмена", command=close_dialog).pack(
             side=tk.RIGHT
         )
-        ttk.Button(button_row, text="Подготовить", command=start_plan).pack(
+        preview_button = ttk.Button(
+            button_row, text="Предпросмотр…", command=preview_plan,
+        )
+        preview_button.pack(side=tk.LEFT)
+        prepare_button = ttk.Button(button_row, text="Подготовить", command=start_plan)
+        prepare_button.pack(
             side=tk.RIGHT, padx=(0, 6)
         )
         dialog.protocol("WM_DELETE_WINDOW", close_dialog)
@@ -49686,6 +52349,7 @@ API Token нужен для создания новых речевых фраг�
         album_template=None,
         reflow_minutes=None,
         group_overrides=None,
+        preserve_physical_groups=None,
     ):
         """Применяет рассчитанный виртуальный план только в главном потоке."""
         pending_reload = bool(
@@ -49748,6 +52412,12 @@ API Token нужен для создания новых речевых фраг�
                     or current_paths
                     != dict(plan_snapshot.get("paths", {}))
                 )
+                expected_timing = plan_snapshot.get("timing_signature")
+                if expected_timing:
+                    current_timing = self._source_plan_timing_snapshot()[2]
+                    snapshot_changed = snapshot_changed or (
+                        current_timing != expected_timing
+                    )
             except (OSError, RuntimeError, TypeError, ValueError):
                 snapshot_changed = True
         if pending_reload or snapshot_changed:
@@ -49791,7 +52461,10 @@ API Token нужен для создания новых речевых фраг�
         estimates = dict(estimates or {})
 
         current_ids = tuple(self._source_tree_file_ids())
-        if set(current_ids) != set(self._source_path_by_id):
+        groups = tuple(tuple(group) for group in groups)
+        planned_ids = tuple(file_id for group in groups for file_id in group)
+        if (set(current_ids) != set(self._source_path_by_id)
+                or planned_ids != current_ids or any(not group for group in groups)):
             self._set_status_label(
                 self.lbl_current_text,
                 "Список TXT изменился — план не применён.",
@@ -49978,6 +52651,10 @@ API Token нужен для создания новых речевых фраг�
         # диапазона/альбома, хотя видимый план использовал пользовательские.
         self.config["synthesis_m4b_template"] = template
         self.config["synthesis_m4b_album_template"] = album_template
+        if preserve_physical_groups is not None:
+            self.config["synthesis_m4b_preserve_physical_groups"] = bool(
+                preserve_physical_groups
+            )
         try:
             self.save_settings()
         except Exception:
@@ -50023,6 +52700,12 @@ API Token нужен для создания новых речевых фраг�
                 "name_template": name_template,
                 "metadata_overrides": copy.deepcopy(metadata_overrides),
             }
+            inherited = group_overrides.get(
+                tuple(str(file_id) for file_id in group_file_ids), {}
+            )
+            for key in ("physical_group_id", "physical_group_name", "plan_origin_id", "plan_origin_name"):
+                if inherited.get(key):
+                    self._source_plan_groups[group_id][key] = str(inherited[key])
             self._source_parent_by_id[group_id] = ""
             self.tree.insert(
                 "", tk.END, iid=group_id, text=group_name,
@@ -50061,7 +52744,8 @@ API Token нужен для создания новых речевых фраг�
                 pass
             self._source_parent_by_id.pop(group_id, None)
 
-        self.tree.configure(show="tree headings", displaycolumns=("status",))
+        self.tree.configure(show="tree headings", displaycolumns=("duration", "status"))
+        self._refresh_source_duration_column()
         try:
             self.tree.heading("#0", text="Группа / файл")
         except tk.TclError:
@@ -50155,7 +52839,7 @@ API Token нужен для создания новых речевых фраг�
                 # Имена в плоском и рекурсивном режимах читаем из ``#0``.
                 # Устаревшее значение ``filename`` скрывается через
                 # поле Tk ``displaycolumns``.
-                self.tree.configure(show="tree headings", displaycolumns=("status",))
+                self.tree.configure(show="tree headings", displaycolumns=("duration", "status"))
                 self.tree.heading("#0", text="Имя файла")
 
                 def insert_node(node, parent=""):
@@ -50188,7 +52872,7 @@ API Token нужен для создания новых речевых фраг�
 
                 insert_node(source_tree)
             else:
-                self.tree.configure(show="tree headings", displaycolumns=("status",))
+                self.tree.configure(show="tree headings", displaycolumns=("duration", "status"))
                 self.tree.heading("#0", text="Имя файла")
                 # Сохраняем для плоского режима тот же естественный порядок, что и для
                 # рекурсивного дерева: ``Глава 2`` должна предшествовать ``Глава 10``, чтобы
@@ -50230,7 +52914,7 @@ API Token нужен для создания новых речевых фраг�
                 ),
                 key=lambda x: self._natural_sort_key(x.name),
             )
-            self.tree.configure(show="tree headings", displaycolumns=("status",))
+            self.tree.configure(show="tree headings", displaycolumns=("duration", "status"))
             self.tree.heading("#0", text="Имя файла")
             self._source_path_by_id = {f.name: f for f in self.txt_files}
             for f in self.txt_files:
@@ -50252,6 +52936,7 @@ API Token нужен для создания новых речевых фраг�
                 return
         self._restoring_source_session = False
         self._sync_source_session_audio()
+        self._start_source_duration_restore()
         self._schedule_source_session_save()
 
         # Сброс прогресс-баров
@@ -50416,9 +53101,9 @@ API Token нужен для создания новых речевых фраг�
         text, tag = status_map.get(status_code, ("?", "queued"))
         old_values = self.tree.item(filename, "values")
         old_tags = self.tree.item(filename, "tags")
-        # У виртуальных групп второй столбец содержит оценочную длительность,
-        # а не имя файла. Обновление статуса должно сохранить это значение,
-        # не заменяя его внутренним идентификатором группы.
+        # Второй, скрытый столбец группы хранит сведения плана вместо имени
+        # файла. Третий содержит видимую длительность. Смена статуса сохраняет
+        # оба значения, а новые измерения обновляют длительность отдельно.
         display_name = filename
         if (
             filename in getattr(self, "_source_group_ids", set())
@@ -50427,8 +53112,12 @@ API Token нужен для создания новых речевых фраг�
         ):
             display_name = old_values[1]
         new_values = (text, display_name)
+        if isinstance(old_values, (tuple, list)) and len(old_values) > 2:
+            new_values += (old_values[2],)
         if tuple(old_values) != new_values or tuple(old_tags) != (tag,):
             self.tree.item(filename, values=new_values, tags=(tag,))
+        if status_code in {"success", "warning", "error"} and getattr(self, "_source_output_durations", {}):
+            self._refresh_source_duration_column((filename,))
 
         # Только однопоточный синтез определяет «текущий» файл. Фоновые
         # FFmpeg-сборки могут завершаться в любом порядке и не должны менять
@@ -50619,6 +53308,32 @@ API Token нужен для создания новых речевых фраг�
             self.lbl_cache_policy_hint.grid()
         else:
             self.lbl_cache_policy_hint.grid_remove()
+
+    def _refresh_cache_publication_journal_hint(self, *_args):
+        """Показывает отдельное предупреждение о восстановлении публикации SQLite."""
+
+        def setting_bool(key, default):
+            try:
+                value = self.settings_vars[key].get()
+            except (KeyError, tk.TclError):
+                value = self.config.get(key, default)
+            return _config_bool(value, default=default)
+
+        text = ""
+        if (
+            setting_bool("use_cache", True)
+            and not setting_bool("cache_publication_journal", True)
+        ):
+            text = (
+                "В SQLite после неожиданного завершения приложения или отключения "
+                "питания последние фрагменты могут не попасть в индекс. При повторном "
+                "синтезе запрос к API может повториться."
+            )
+        self.lbl_cache_publication_journal_hint.configure(text=text)
+        if text:
+            self.lbl_cache_publication_journal_hint.grid()
+        else:
+            self.lbl_cache_publication_journal_hint.grid_remove()
 
     def _open_cache_settings(self):
         """Открывает ограничения кэша, сохраняя выбранные пользователем значения."""
@@ -50829,13 +53544,9 @@ API Token нужен для создания новых речевых фраг�
                     "чтобы восстановить их из дерева, затем проверьте теги и повторите запуск. "
                     "Объединение всей очереди вместо этих частей отменено."
                 )
-            for group_id, group in getattr(
-                self, "_source_plan_groups", {}
-            ).items():
-                if isinstance(group, dict):
-                    snapshot = copy.deepcopy(group)
-                    snapshot.setdefault("id", str(group_id))
-                    source_group_records.append(snapshot)
+            # Тот же снимок физических/виртуальных групп используют помощник
+            # и запуск: границы предварительного просмотра сохраняются в сборке.
+            source_group_records = list(self._source_planning_group_records())
             # Локальные теги части должны применяться и при одном основном
             # формате без явно созданного набора выходов. В этом случае
             # материализуем совместимую одиночную цель и используем тот же
@@ -51053,6 +53764,10 @@ API Token нужен для создания новых речевых фраг�
         )
         processing_config["source_plan_revision"] = getattr(
             self, "_source_plan_revision", 0
+        )
+        processing_config["source_duration_settings_signature"] = self._source_duration_settings_signature()
+        processing_config["source_output_durations"] = copy.deepcopy(
+            getattr(self, "_source_output_durations", {})
         )
         skip_existing = bool(self.settings_vars["skip_existing"].get())
         if not self._confirm_source_cache_policy(processing_config, skip_existing):
@@ -51485,6 +54200,30 @@ API Token нужен для создания новых речевых фраг�
         source_output_status = None
         source_runtime_failures = []
         source_runtime_failure_lock = threading.Lock()
+        duration_revision = processing_config.get("source_plan_revision", 0)
+        duration_signature = processing_config.get("source_duration_settings_signature") or self._source_duration_settings_signature(processing_config)
+        duration_cache = copy.deepcopy(processing_config.get("source_output_durations", {}))
+        duration_lock = threading.Lock()
+
+        def publish_output_duration(record):
+            """Измеряет опубликованное аудио в рабочем потоке, без декодирования."""
+            try:
+                key = str(Path(record["path"]).expanduser().resolve())
+                with duration_lock:
+                    cached = duration_cache.get(key)
+                measured = measure_source_output_duration(record, cached)
+                if measured is not None:
+                    with duration_lock:
+                        duration_cache[key] = measured
+                if measured is not None:
+                    self._post_to_ui(
+                        self._remember_source_output_durations,
+                        duration_revision, duration_signature, (measured,),
+                    )
+            except Exception:
+                # Необязательная подпись не должна менять успех публикации аудио.
+                logging.debug("Не удалось обновить длительность выхода", exc_info=True)
+
         try:
             total_files = len(items_to_process)
             input_dir = Path(processing_config["input_dir"]).expanduser().resolve()
@@ -52107,6 +54846,16 @@ API Token нужен для создания новых речевых фраг�
                     if id(record) in refreshed_timecodes:
                         status = "warning" if refreshed_timecodes[id(record)]["status"] == "warning" else "success"
                     source_output_status.register(*output_status_registration(record, status))
+                    if record.get("kind") != "m4b" and (
+                        status == "success" or (status == "warning" and id(record) in refreshed_timecodes)
+                    ):
+                        # Готовый M4B измеряется в его штатной стадии пропуска.
+                        # Иначе обычный пул и конвейер могут одновременно
+                        # прочитать метаданные одной книги при первом возобновлении.
+                        if source_target_queue is not None:
+                            source_target_queue.put(lambda record=record: publish_output_duration(record))
+                        else:
+                            publish_output_duration(record)
                 completed_rows = source_output_status.initial_completed_rows()
                 if completed_rows:
                     self._post_to_ui(
@@ -52117,12 +54866,17 @@ API Token нужен для создания новых речевых фраг�
 
             def finish_regular_records(records, aggregate, final_status, source_status="success"):
                 results = {
-                    str(Path(row["path"]).resolve()): row.get("status", "error")
+                    str(Path(row["path"]).resolve()): row
                     for row in aggregate.get("results", ())
                 }
                 statuses = []
                 for record in records:
-                    result_status = results.get(str(Path(record["path"]).resolve()), final_status)
+                    row = results.get(str(Path(record["path"]).resolve()), {})
+                    result_status = row.get("status", final_status)
+                    if source_status == "success" and (
+                        result_status in {"success", "skipped"} or source_timecode_issue_only(row)
+                    ):
+                        publish_output_duration(record)
                     if result_status in {"success", "skipped"}:
                         result_status = source_status
                     elif final_status == "warning" and result_status == "error":
@@ -52364,6 +55118,7 @@ API Token нужен для создания новых речевых фраг�
                 if pipeline_status == "success" or (
                     pipeline_status == "warning" and timecode_issue_only
                 ):
+                    publish_output_duration(record)
                     with source_m4b_pipeline_status_lock:
                         accepted_m4b_records.append(record)
                 update_source_output_status([(output_task_id(record), pipeline_status)])
@@ -52875,6 +55630,10 @@ API Token нужен для создания новых речевых фраг�
                 if skip_existing and out_filepath.exists():
                     file_status = processor.processing_statuses_ram.get(str(out_filepath.resolve()), "success")
                     if file_status == "success":
+                        publish_output_duration({
+                            "path": out_filepath, "file_ids": (str(item_id),),
+                            "kind": "file", "target_index": 0,
+                        })
                         self._post_to_ui(self.update_file_status, item_id, "success")
                         self._post_to_ui(self.update_total_ui, idx + 1, total_files)
                         continue
@@ -52943,7 +55702,8 @@ API Token нужен для создания новых речевых фраг�
                     )
 
                 def on_complete(
-                    filename, status, audio=None, _item_id=item_id
+                    filename, status, audio=None, _item_id=item_id,
+                    _output_path=out_filepath,
                 ):
                     # Сигнал завершения приходит из фонового потока FFmpeg уже после
                     # перехода очереди к следующему TXT. Фиксируем идентификатор в
@@ -52958,6 +55718,11 @@ API Token нужен для создания новых речевых фраг�
                     )
                     if status in {"warning", "error"}:
                         mark_source_runtime_failure("target", _item_id)
+                    if status == "success":
+                        publish_output_duration({
+                            "path": _output_path, "file_ids": (str(_item_id),),
+                            "kind": "file", "target_index": 0,
+                        })
                     self._post_to_ui(
                         self.update_file_status, _item_id, display_status
                     )
@@ -53466,6 +56231,7 @@ API Token нужен для создания новых речевых фраг�
                     if m4b_status == "success" or (
                         m4b_status == "warning" and timecode_issue_only
                     ):
+                        publish_output_duration(m4b_record)
                         accepted_m4b_records.append(m4b_record)
                     update_source_output_status([(output_task_id(m4b_record), m4b_status)])
 
@@ -54302,7 +57068,13 @@ API Token нужен для создания новых речевых фраг�
         ).pack(side=tk.RIGHT, padx=(0, 7))
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
         dialog.bind("<Escape>", lambda _event: dialog.destroy())
-        self._center_popup(dialog, 300, 200)
+        dialog.update_idletasks()
+        self._center_popup(
+            dialog,
+            max(320, dialog.winfo_reqwidth() + 24),
+            max(200, dialog.winfo_reqheight() + 16),
+            fit_screen=True,
+        )
 
     def import_glossary(self):
         filepath = filedialog.askopenfilename(
