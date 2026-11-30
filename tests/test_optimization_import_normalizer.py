@@ -36,7 +36,7 @@ class LargeBookImportTests(unittest.TestCase):
             studio.BeautifulSoup(html, "html.parser"), ["div", "p"]
         )
         self.assertEqual(text, (
-            "Перед связным текстом\nПосле переноса Вложенный абзац .\n"
+            "Перед связным текстом\nПосле переноса\nВложенный абзац.\n"
             "Хвост\nСледующий абзац."
         ))
 

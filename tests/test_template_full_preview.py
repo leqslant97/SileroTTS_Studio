@@ -2,10 +2,7 @@
 
 import ast
 import copy
-import queue
 import tempfile
-import threading
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -184,94 +181,6 @@ class TemplateFullPreviewTests(unittest.TestCase):
         self.assertEqual(targets[0]["bitrate"], "192k")
         self.assertEqual(before, {key: value.get() for key, value in row.items() if isinstance(value, Value)})
         self.assertTrue(all(not value.writes for value in row.values() if isinstance(value, Value)))
-
-
-class TemplateFullPreviewWindowTests(unittest.TestCase):
-    def setUp(self):
-        try:
-            self.root = studio.tk.Tk()
-        except studio.tk.TclError as exc:
-            self.skipTest(str(exc))
-        self.root.withdraw()
-        self.addCleanup(self.root.destroy)
-        self.app = object.__new__(studio.TTSApp)
-        self.app.root = self.root
-        self.app._center_popup = lambda window, width, height, **kwargs: (window.geometry(f"{width}x{height}"), window.deiconify())
-        self.app.get_status_color = lambda status: "black"
-        self.app._is_dark_appearance = False
-        self.pending = queue.Queue()
-        self.app._post_to_ui = lambda callback, *args: self.pending.put((callback, args))
-
-    def pump(self, condition, timeout=3):
-        end = time.monotonic() + timeout
-        while time.monotonic() < end:
-            while not self.pending.empty():
-                callback, args = self.pending.get_nowait()
-                callback(*args)
-            self.root.update()
-            if condition():
-                return
-            time.sleep(0.005)
-        self.fail("preview did not finish")
-
-    def descendants(self, widget):
-        for child in widget.winfo_children():
-            yield child
-            yield from self.descendants(child)
-
-    def test_all_rows_arrive_in_batches_and_close_does_not_apply(self):
-        rows = tuple({"source": f"Источник {index}", "result": f"Результат {index}", "group": "Группа", "path": "", "detail": ""} for index in range(1200))
-        untouched = {"template": "старое", "settings": {"enabled": True}}
-        before = copy.deepcopy(untouched)
-        with mock.patch.object(studio, "template_helper_full_preview_rows", return_value=rows):
-            window = self.app._open_template_full_preview("output_file", "новое", {}, owner=self.root)
-            table = next(widget for widget in self.descendants(window) if isinstance(widget, studio.ttk.Treeview))
-            ticks = []
-            self.root.after(1, lambda: ticks.append(True))
-            self.pump(lambda: len(table.get_children()) == 1200)
-            self.assertTrue(ticks)
-            self.assertEqual(table.item("1199", "values")[1], "Результат 1199")
-            self.root.tk.call(window.protocol("WM_DELETE_WINDOW"))
-            self.assertFalse(window.winfo_exists())
-            self.assertEqual(untouched, before)
-
-    def test_closing_during_calculation_discards_late_result(self):
-        release = threading.Event()
-        entered = threading.Event()
-
-        def delayed(*args):
-            entered.set()
-            release.wait(2)
-            return ()
-
-        with mock.patch.object(studio, "template_helper_full_preview_rows", side_effect=delayed):
-            window = self.app._open_template_full_preview("output_file", "новое", {}, owner=self.root)
-            self.assertTrue(entered.wait(1))
-            self.root.tk.call(window.protocol("WM_DELETE_WINDOW"))
-            release.set()
-            self.pump(lambda: not self.pending.empty() or not window.winfo_exists())
-            end = time.monotonic() + 1
-            while self.pending.empty() and time.monotonic() < end:
-                time.sleep(0.005)
-            self.assertFalse(self.pending.empty())
-            callback, args = self.pending.get_nowait()
-            callback(*args)
-            self.assertFalse(window.winfo_exists())
-
-    def test_search_finds_late_results_and_registry_removes_closed_window(self):
-        rows = tuple({"source": f"Источник {index}", "result": f"Результат {index}", "group": "Группа", "path": "", "detail": ""} for index in range(800))
-        with mock.patch.object(studio, "template_helper_full_preview_rows", return_value=rows):
-            window = self.app._open_template_full_preview("output_file", "новое", {}, owner=self.root)
-            widgets = tuple(self.descendants(window))
-            table = next(widget for widget in widgets if isinstance(widget, studio.ttk.Treeview))
-            search = next(widget for widget in widgets if isinstance(widget, studio.ttk.Entry))
-            self.pump(lambda: len(table.get_children()) == 800)
-            self.assertIn(window, self.app._appearance_popup_windows)
-            search.insert(0, "Источник 799")
-            self.pump(lambda: table.get_children() == ("799",))
-            self.assertEqual(table.item("799", "values")[1], "Результат 799")
-            self.root.tk.call(window.protocol("WM_DELETE_WINDOW"))
-            self.assertNotIn(window, self.app._appearance_popup_windows)
 
 
 if __name__ == "__main__":

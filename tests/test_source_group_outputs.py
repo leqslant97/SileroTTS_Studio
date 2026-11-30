@@ -91,6 +91,67 @@ class SourceGroupOutputPlanningTests(unittest.TestCase):
                 self.assertEqual(records[0]["source_paths"], tuple(self.files))
                 self.assertEqual(records[0]["kind"], "group")
 
+    def test_physical_groups_split_independently_and_keep_local_names(self):
+        groups = [
+            {
+                "id": "dir:Том 01", "name": "Том 01", "name_template": None,
+                "physical": True, "file_ids": [str(path) for path in self.files[:2]],
+            },
+            {
+                "id": "dir:Том 02", "name": "Том 02", "name_template": None,
+                "physical": True, "file_ids": [str(path) for path in self.files[2:]],
+            },
+        ]
+        records = self.plan(
+            [{"format": "m4b", "assembly_mode": "merge", "max_chapters": 1}],
+            groups=groups,
+        )
+        self.assertEqual(
+            [record["file_ids"] for record in records],
+            [tuple([str(path)]) for path in self.files],
+        )
+        self.assertEqual(
+            [record["group_name"] for record in records],
+            ["Том 01-1", "Том 01-2", "Том 02-1", "Том 02-2"],
+        )
+        self.assertEqual(
+            [record["path"].name for record in records],
+            ["Том 01-1.m4b", "Том 01-2.m4b", "Том 02-1.m4b", "Том 02-2.m4b"],
+        )
+        explicit = self.plan(
+            [{"format": "m4b", "max_chapters": 1, "filename_template": "{group}-{part}"}],
+            groups=groups,
+        )
+        self.assertEqual(
+            [record["path"].name for record in explicit],
+            ["Том 01-1.m4b", "Том 01-2.m4b", "Том 02-3.m4b", "Том 02-4.m4b"],
+        )
+
+    def test_physical_group_overrides_do_not_cross_folder_boundaries(self):
+        groups = [
+            {"name": "Том 01", "name_template": None, "physical": True,
+             "file_ids": ("a", "b", "c", "d")},
+            {"name": "Том 02", "name_template": None, "physical": True,
+             "file_ids": ("e", "f")},
+        ]
+        chunks = studio.split_estimated_source_group_records(
+            groups,
+            {value: 60 for value in "abcdef"},
+            120,
+            max_files=2,
+        )
+        self.assertEqual(
+            [item["file_ids"] for item in chunks],
+            [("a", "b"), ("c", "d"), ("e", "f")],
+        )
+        overrides = studio.source_group_boundary_overrides(
+            groups, [item["file_ids"] for item in chunks]
+        )
+        self.assertEqual(
+            [overrides[item["file_ids"]]["name"] for item in chunks],
+            ["Том 01-1", "Том 01-2", "Том 02"],
+        )
+
     def test_group_template_has_number_starts_and_physical_filename(self):
         records = self.plan([{
             "format": "mp3", "assembly_mode": "merge",

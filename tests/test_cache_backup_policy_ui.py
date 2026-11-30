@@ -96,6 +96,42 @@ class CacheBackupPolicyUITests(unittest.TestCase):
                                              selected=str(self.cache / "unsafe.zip")), (None, 1))
         self.app._show_error.assert_called_once()
 
+    def test_archive_dialogs_preserve_dotted_names_and_existing_zip_extension(self):
+        self.app.del_after_zip = mock.Mock(get=lambda: False)
+        self.app._finish_cache_archive = mock.Mock()
+        for name, expected in (("ноябрь.28", "ноябрь.28.zip"), ("copy.ZIP", "copy.ZIP")):
+            selected = str(self.directory / name)
+            destination = self.directory / expected
+            with self.subTest(name=name):
+                self.assertEqual(self.mutation_dialog("Продолжить", requested=True, selected=selected),
+                                 (destination, 1))
+                with (
+                    mock.patch.object(studio.filedialog, "asksaveasfilename", return_value=selected),
+                    mock.patch.object(studio.threading, "Thread", ImmediateThread),
+                    mock.patch.object(studio, "create_cache_archive", return_value=destination) as archive,
+                ):
+                    self.app.archive_cache()
+                archive.assert_called_once_with(self.cache, destination)
+                self.app._end_cache_operation("archive")
+
+    def test_refused_zip_link_stops_both_dialogs_before_archive_or_cleanup(self):
+        self.app.del_after_zip = mock.Mock(get=lambda: True)
+        destination = self.directory / "existing.zip"
+        with mock.patch.object(Path, "is_symlink", autospec=True,
+                               side_effect=lambda path: path == destination):
+            self.assertEqual(self.mutation_dialog("Продолжить", requested=True, selected=str(destination)),
+                             (None, 1))
+            with (
+                mock.patch.object(studio.filedialog, "asksaveasfilename", return_value=str(destination)),
+                mock.patch.object(studio, "create_cache_archive") as archive,
+                mock.patch.object(studio, "clear_cache_storage") as clear,
+            ):
+                self.app.archive_cache()
+        archive.assert_not_called()
+        clear.assert_not_called()
+        self.assertIsNone(self.app._cache_operation)
+        self.assertEqual(self.app._show_error.call_count, 2)
+
     def test_operation_is_reserved_during_confirmation_and_cancel_releases_it(self):
         def confirm(*_args):
             self.assertEqual(self.app._cache_operation, "delete")

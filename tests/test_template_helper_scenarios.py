@@ -391,6 +391,76 @@ class TemplateHelperScenarioTests(unittest.TestCase):
         self.assertEqual(studio.render_template_helper_preview("m4b_part", "Книга {group_index}-{range}", preview_data=data),
                          ("Книга 1-01-06.m4b", "Книга 2-07-12.m4b"))
 
+    def test_source_helper_keeps_physical_subgroups_and_shows_full_details(self):
+        app = studio.TTSApp.__new__(studio.TTSApp)
+        app.config = {
+            "input_dir": "/tmp/physical-book",
+            "output_dir": "/tmp/helper-output",
+            "source_book_name": "Книга",
+            "synthesis_m4b_template": "",
+            "include_subdirs": True,
+            "synthesis_m4b_preserve_physical_groups": True,
+        }
+        app._source_path_by_id = {
+            f"Том {volume}/{chapter:02d}.txt": f"/tmp/physical-book/Том {volume}/{chapter:02d}.txt"
+            for volume in ("01", "02")
+            for chapter in range(1, 5)
+        }
+
+        class Tree:
+            roots = ("dir:Том 01", "dir:Том 02")
+            children = {
+                "dir:Том 01": tuple(f"Том 01/{chapter:02d}.txt" for chapter in range(1, 5)),
+                "dir:Том 02": tuple(f"Том 02/{chapter:02d}.txt" for chapter in range(1, 5)),
+            }
+
+            def get_children(self, item=""):
+                return self.roots if not item else self.children.get(item, ())
+
+            def item(self, item, _option=None):
+                return item.split(":", 1)[-1]
+
+        app.tree = Tree()
+        app._source_plan_groups = {}
+        app._source_runtime_m4b_records = None
+
+        def tree_file_ids(item=""):
+            result = []
+            for child in app.tree.get_children(item):
+                if child in app._source_path_by_id:
+                    result.append(child)
+                else:
+                    result.extend(tree_file_ids(child))
+            return result
+
+        app._source_tree_file_ids = tree_file_ids
+        data = app._template_helper_source_preview_data(
+            target={"format": "m4b", "assembly_mode": "merge", "max_chapters": 2}
+        )
+        self.assertEqual(
+            [context["group"] for context in data["contexts"]],
+            ["Том 01-1", "Том 01-2", "Том 02-1", "Том 02-2"],
+        )
+        rows = studio.template_helper_full_preview_rows("m4b_part", "", data)
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows[0]["result"], "Том 01-1.m4b")
+        self.assertIn("TXT в части: 2", rows[0]["detail"])
+        self.assertIn("Том 01/01.txt", rows[0]["detail"])
+
+        app.config["synthesis_m4b_preserve_physical_groups"] = False
+        flat = app._template_helper_source_preview_data(
+            target={"format": "m4b", "assembly_mode": "merge", "max_chapters": 2}
+        )
+        self.assertEqual(
+            [record["file_ids"] for record in studio._template_helper_plan_records(flat)],
+            [
+                tuple(app._source_path_by_id)[0:2],
+                tuple(app._source_path_by_id)[2:4],
+                tuple(app._source_path_by_id)[4:6],
+                tuple(app._source_path_by_id)[6:8],
+            ],
+        )
+
     def test_source_group_name_alias_uses_book_before_names_are_generated(self):
         data = {"contexts": [{"book": "Книга", "name": "Старая группа", "part": 1, "parts": 1}]}
         self.assertEqual(studio.render_template_helper_preview("source_group", "{name}|{group}|{source_name}", preview_data=data),

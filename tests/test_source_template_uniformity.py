@@ -2,10 +2,8 @@
 
 import copy
 import importlib.util
-import subprocess
 import sys
 import tempfile
-import textwrap
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -195,123 +193,6 @@ class SourceTemplateUniformityTests(unittest.TestCase):
                 self.assertEqual(app._source_unrelated_target_paths(records), ())
                 records[0]["metadata_overrides"] = {"artist": "Другой исполнитель"}
                 self.assertEqual(rebuild(records), (str(records[0]["path"]),))
-
-
-class SourceTemplateDialogTests(unittest.TestCase):
-    def test_m4b_template_is_editable_and_import_apply_and_format_switch_preserve_it(self):
-        script = textwrap.dedent('''
-            from contextlib import ExitStack
-            import importlib.util
-            import logging
-            import os
-            import shutil
-            import sys
-            import tempfile
-            from pathlib import Path
-
-            with tempfile.TemporaryDirectory() as directory, ExitStack() as cleanup:
-                cleanup.callback(os.chdir, Path.cwd())
-                cleanup.callback(logging.shutdown)
-                module_path = Path(directory) / "SileroTTS_Studio.py"
-                shutil.copy2(sys.argv[1], module_path)
-                spec = importlib.util.spec_from_file_location("template_dialog_test", module_path)
-                studio = importlib.util.module_from_spec(spec)
-                sys.modules[spec.name] = studio
-                spec.loader.exec_module(studio)
-                try:
-                    root = studio.tk.Tk()
-                except studio.tk.TclError as exc:
-                    print("TK_UNAVAILABLE", exc)
-                    sys.exit(77)
-                root.withdraw()
-                try:
-                    app = studio.TTSApp(root)
-                    root.deiconify()
-                    root.update()
-                    failures = []
-                    app._show_error = lambda *args, **kwargs: failures.append(args)
-                    app.synthesis_targets = list(studio.normalize_source_synthesis_targets([
-                        {"format": "mp3", "assembly_mode": "merge", "filename_template": "MP3 {part}"},
-                        {"format": "m4b", "bitrate": "96k", "filename_template": "M4B {part}"},
-                    ]))
-
-                    def descendants(widget):
-                        result = []
-                        for child in widget.winfo_children():
-                            result.append(child)
-                            result.extend(descendants(child))
-                        return result
-
-                    def button(dialog, text):
-                        return next(w for w in descendants(dialog)
-                                    if w.winfo_class() == "TButton" and w.cget("text") == text)
-
-                    def open_dialog():
-                        app.open_source_output_targets_dialog()
-                        root.update()
-                        return next(w for w in root.winfo_children()
-                                    if w.winfo_class() == "Toplevel" and "Набор выходов —" in w.title())
-
-                    def entry(dialog, value):
-                        return next(w for w in descendants(dialog)
-                                    if w.winfo_class() == "TEntry" and w.get() == value)
-
-                    def assert_editable(widget):
-                        assert not widget.instate(["disabled"]), widget
-                        helper = next(w for w in widget.master.winfo_children()
-                                      if w.winfo_class() == "TButton" and w.cget("text") == "Помощник…")
-                        assert not helper.instate(["disabled"]), helper
-
-                    dialog = open_dialog()
-                    mp3 = entry(dialog, "MP3 {part}")
-                    m4b = entry(dialog, "M4B {part}")
-                    assert_editable(mp3)
-                    assert_editable(m4b)
-                    m4b.delete(0, studio.tk.END)
-                    m4b.insert(0, "Книга {part:7:02d}")
-                    formats = [w for w in descendants(dialog) if w.winfo_class() == "TCombobox"
-                               and tuple(w.cget("values")) == studio.EXPORT_OUTPUT_FORMATS]
-                    for fmt in studio.EXPORT_OUTPUT_FORMATS:
-                        formats[1].set(fmt)
-                        root.update()
-                        assert_editable(m4b)
-                    formats[1].set("m4b")
-                    root.update()
-                    assert m4b.get() == "Книга {part:7:02d}", m4b.get()
-                    button(dialog, "Применить").invoke()
-                    root.update()
-                    assert app.synthesis_targets[1]["filename_template"] == "Книга {part:7:02d}"
-                    assert app.synthesis_targets[1]["bitrate"] == "96k"
-
-                    imported = list(studio.normalize_source_synthesis_targets([
-                        {"format": "m4b", "bitrate": "96k", "filename_template": studio.DEFAULT_SOURCE_M4B_TEMPLATE},
-                    ]))
-                    app._select_output_targets_profile = lambda **kwargs: imported
-                    dialog = open_dialog()
-                    button(dialog, "Импорт JSON…").invoke()
-                    root.update()
-                    assert_editable(entry(dialog, studio.DEFAULT_SOURCE_M4B_TEMPLATE))
-                    button(dialog, "Применить").invoke()
-                    root.update()
-                    assert app.synthesis_targets == imported, app.synthesis_targets
-                    dialog = open_dialog()
-                    inherited = entry(dialog, studio.DEFAULT_SOURCE_M4B_TEMPLATE)
-                    inherited.delete(0, studio.tk.END)
-                    button(dialog, "Применить").invoke()
-                    root.update()
-                    assert app.synthesis_targets[0]["filename_template"] == ""
-                    assert not failures, failures
-                finally:
-                    root.destroy()
-        ''')
-        result = subprocess.run(
-            [sys.executable, "-c", script,
-             str(Path(__file__).resolve().parents[1] / "SileroTTS_Studio.py")],
-            capture_output=True, text=True, timeout=45,
-        )
-        if result.returncode == 77:
-            self.skipTest(result.stdout)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

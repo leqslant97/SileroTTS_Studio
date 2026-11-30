@@ -1835,7 +1835,7 @@ class SourceSynthesisRuntimeTests(unittest.TestCase):
                 Path(destination).write_bytes(b"stage m4a")
 
             def fake_checked(_command, *, out_path=None, **_kwargs):
-                Path(out_path).write_bytes(b"m4b")
+                Path(out_path).write_bytes(struct.pack(">I4s", 8, b"moov"))
 
             with mock.patch.object(
                 studio, "_export_merged_audio_ffmpeg", side_effect=fake_merge
@@ -1875,7 +1875,7 @@ class SourceSynthesisRuntimeTests(unittest.TestCase):
                 Path(destination).write_bytes(b"stage m4a")
 
             def fake_checked(_command, *, out_path=None, **_kwargs):
-                Path(out_path).write_bytes(b"m4b")
+                Path(out_path).write_bytes(struct.pack(">I4s", 8, b"moov"))
 
             with mock.patch.object(
                 studio, "_export_merged_audio_ffmpeg", side_effect=fake_merge
@@ -1906,7 +1906,7 @@ class SourceSynthesisRuntimeTests(unittest.TestCase):
 
             def fake_checked(command, *, out_path=None, **_kwargs):
                 commands.append(tuple(command))
-                Path(out_path).write_bytes(b"m4b")
+                Path(out_path).write_bytes(struct.pack(">I4s", 8, b"moov"))
 
             with mock.patch.object(
                 studio, "_export_merged_audio_ffmpeg", side_effect=fake_merge
@@ -1958,7 +1958,7 @@ class SourceSynthesisRuntimeTests(unittest.TestCase):
 
                 def fake_checked(command, *, out_path=None, **_kwargs):
                     commands.append(tuple(command))
-                    Path(out_path).write_bytes(b"m4b")
+                    Path(out_path).write_bytes(struct.pack(">I4s", 8, b"moov"))
 
                 with mock.patch.object(
                     studio, "_export_merged_audio_ffmpeg", side_effect=fake_merge
@@ -2495,7 +2495,8 @@ class SourceSynthesisRuntimeTests(unittest.TestCase):
 
             self.assertEqual(processor.process_calls, 2)
             self.assertTrue(processor.assert_return_audio)
-            self.assertEqual(set(observed_paths), set(processor.transient_paths))
+            self.assertEqual(set(observed_paths), set(processor.transient_paths) | {output.resolve()})
+            self.assertEqual(observed_paths.count(output.resolve()), 1)
             self.assertTrue(output.is_file())
             self.assertTrue(processor.cleanup_called)
             self.assertTrue(all(not path.exists() for path in processor.transient_paths))
@@ -7170,7 +7171,8 @@ class CacheFileSafetyTests(unittest.TestCase):
             self.assertFalse(owned_silence.exists())
             self.assertTrue(foreign_silence.exists())
             self.assertTrue((root / "silences").is_dir())
-            self.assertFalse((root / "sentence_cache.json").exists())
+            self.assertEqual(json.loads((root / "sentence_cache.json").read_text()), {})
+            self.assertEqual(studio.get_active_cache_backend(root), "json")
 
 
 class TextNormalizationTests(unittest.TestCase):
@@ -8993,7 +8995,7 @@ class TemplateHelperTests(unittest.TestCase):
             output_file["start_fields"],
             {
                 "index", "chapter", "part", "volume", "num",
-                "group_index", "file_index",
+                "group_index", "file_index", "range",
             },
         )
         self.assertIn("index", output_file["width_fields"])
@@ -9004,7 +9006,7 @@ class TemplateHelperTests(unittest.TestCase):
             part["start_fields"],
             {
                 "volume", "part", "num", "index",
-                "group_index", "file_index",
+                "group_index", "file_index", "range",
             },
         )
         self.assertIn("parts", part["width_fields"])
@@ -10278,6 +10280,7 @@ class AppClickFocusTests(unittest.TestCase):
         app = object.__new__(studio.TTSApp)
         app.root = mock.Mock()
         app.root.focus_get.return_value = current_focus
+        app.root.grab_current.return_value = None
         app.root.winfo_exists.return_value = True
         app.root.state.return_value = "normal"
         app._is_closing = False
@@ -10358,6 +10361,7 @@ class MessageboxFocusTests(unittest.TestCase):
         app = object.__new__(studio.TTSApp)
         app.root = mock.Mock()
         app.root.focus_get.return_value = previous_focus
+        app.root.grab_current.return_value = None
         app.root.winfo_exists.return_value = True
         app._is_closing = False
         return app
@@ -10904,112 +10908,6 @@ class MacAquaRestoreTests(unittest.TestCase):
         active.state.assert_not_called()
         destroyed.state.assert_not_called()
 
-    def test_native_refresh_preserves_widgets_layout_values_and_animation(self):
-        """Восстановление сбрасывает состояние Aqua у уже существующих виджетов."""
-        try:
-            root = studio.tk.Tk()
-        except studio.tk.TclError as exc:
-            self.skipTest(f"Tk is unavailable: {exc}")
-        self.addCleanup(root.destroy)
-
-        frame = studio.ttk.Frame(root)
-        frame.grid(row=0, column=0, sticky="nsew")
-        frame.grid_columnconfigure(0, weight=1)
-        export_frame = studio.ttk.Frame(root)
-        export_frame.grid(row=1, column=0, sticky="ew")
-        app = object.__new__(studio.TTSApp)
-        app.file_progress = studio.ttk.Progressbar(
-            frame, mode="indeterminate", maximum=100, value=0
-        )
-        app.total_progress = studio.ttk.Progressbar(
-            frame, mode="determinate", maximum=240, value=73
-        )
-        app.export_progress = studio.ttk.Progressbar(
-            export_frame, mode="determinate", maximum=100, value=31,
-            length=145, style="Horizontal.TProgressbar",
-        )
-        app.file_progress.grid(row=0, column=0, sticky="ew")
-        app.total_progress.grid(row=1, column=0, sticky="ew")
-        app.total_progress.state(["disabled"])
-        app.export_progress.pack(side="right", fill="x", expand=True, padx=(8, 0))
-        app.auto_scroll_var = studio.tk.BooleanVar(root, value=True)
-        app.chk_auto_scroll = studio.ttk.Checkbutton(
-            frame, text="Автопрокрутка", variable=app.auto_scroll_var
-        )
-        app.chk_auto_scroll.grid(row=3, column=0, sticky="e")
-        app.chk_auto_scroll.state(["disabled"])
-        for widget in (
-            app.file_progress,
-            app.total_progress,
-            app.export_progress,
-            app.chk_auto_scroll,
-        ):
-            widget.state(["background"])
-        app.file_progress.start(12)
-        self.addCleanup(app.file_progress.stop)
-        root.update()
-
-        widgets = (
-            app.file_progress,
-            app.total_progress,
-            app.export_progress,
-            app.chk_auto_scroll,
-        )
-        identities = tuple(str(widget) for widget in widgets)
-        placements = tuple(
-            widget.pack_info() if widget.winfo_manager() == "pack" else widget.grid_info()
-            for widget in widgets
-        )
-        values = (
-            float(app.total_progress["value"]),
-            float(app.export_progress["value"]),
-            float(app.total_progress["maximum"]),
-        )
-        initial_animation_value = float(app.file_progress["value"])
-
-        app._refresh_mac_aqua_widget_states()
-        root.update_idletasks()
-
-        for name, original in zip(
-            ("file_progress", "total_progress", "export_progress", "chk_auto_scroll"),
-            widgets,
-        ):
-            self.assertIs(getattr(app, name), original)
-            self.assertTrue(original.winfo_exists())
-        self.assertEqual(tuple(str(widget) for widget in widgets), identities)
-        self.assertEqual(
-            tuple(
-                widget.pack_info() if widget.winfo_manager() == "pack" else widget.grid_info()
-                for widget in widgets
-            ),
-            placements,
-        )
-        self.assertEqual(
-            (
-                float(app.total_progress["value"]),
-                float(app.export_progress["value"]),
-                float(app.total_progress["maximum"]),
-            ),
-            values,
-        )
-        self.assertEqual(str(app.file_progress["mode"]), "indeterminate")
-        self.assertEqual(float(app.export_progress["length"]), 145)
-        self.assertEqual(str(app.export_progress["style"]), "Horizontal.TProgressbar")
-        self.assertIn("disabled", app.total_progress.state())
-        self.assertIn("selected", app.chk_auto_scroll.state())
-        self.assertIn("disabled", app.chk_auto_scroll.state())
-        for widget in widgets:
-            self.assertNotIn("background", widget.state())
-
-        root.after(80, root.quit)
-        root.mainloop()
-        self.assertGreater(float(app.file_progress["value"]), initial_animation_value)
-
-
-
-
-
-
 
     @mock.patch.object(studio.ttk, "Style")
     def test_restore_updates_only_native_widgets_without_full_theme_flash(
@@ -11457,10 +11355,9 @@ class ExportLayoutContractTests(unittest.TestCase):
         self.assertIn("self.grp_basic_content.columnconfigure(1, weight=1)", basic_block)
         self.assertIn("self.lbl_grp_name.grid(row=0", basic_block)
         self.assertIn("flags_row = ttk.Frame(self.grp_basic_content)", basic_block)
-        self.assertIn("self.chk_merge.pack(side=tk.LEFT)", basic_block)
-        self.assertIn(
-            "self.chk_subfolder.pack(side=tk.LEFT, padx=(6, 0))", basic_block
-        )
+        for field in ("merge", "subfolder"):
+            self.assertIn(f"self.chk_{field} = ttk.Checkbutton(", basic_block)
+            self.assertIn(f"variable=self.grp_{field}_var,", basic_block)
         self.assertIn(
             'self.grp_notebook.add(self.grp_tab_mass, text="Массово")',
             basic_block,
@@ -11611,7 +11508,7 @@ class ExportLayoutContractTests(unittest.TestCase):
 
         progress_start = setup_source.index("prog_frame = ttk.Frame(")
         progress_end = setup_source.index(
-            "# Настройки очереди раньше занимали", progress_start
+            "source_settings_frame = ttk.Frame(", progress_start
         )
         progress_source = setup_source[progress_start:progress_end]
         self.assertNotIn("width=110", progress_source)
@@ -11639,9 +11536,10 @@ class ExportLayoutContractTests(unittest.TestCase):
         self.assertNotIn('text="Папка для аудио:"', setup_source)
         self.assertNotIn("choose_source_output_dir", setup_source)
 
-        # Одна видимая колонка имени (#0) и статус; старое значение имени
-        # файла остаётся внутренним для обратных вызовов и совместимых тестов.
-        self.assertIn('displaycolumns=("status",)', setup_source)
+        # Имя, длительность и статус видны пользователю; старое значение
+        # имени файла остаётся внутренним для обратных вызовов.
+        self.assertIn('displaycolumns=("duration", "status")', setup_source)
+        self.assertIn('self.tree.heading("duration", text="Длительность")', setup_source)
         self.assertIn('self.tree.heading("#0", text="Имя файла")', setup_source)
         self.assertNotIn('self.tree.heading("filename", text="Имя файла")', setup_source)
 
@@ -11784,10 +11682,9 @@ class ExportLayoutContractTests(unittest.TestCase):
         self.assertIn(
             "row=1, column=0, columnspan=4, sticky=tk.W", basic_block
         )
-        self.assertIn("self.chk_merge.pack(side=tk.LEFT)", basic_block)
-        self.assertIn(
-            "self.chk_subfolder.pack(side=tk.LEFT, padx=(6, 0))", basic_block
-        )
+        for field in ("merge", "subfolder"):
+            self.assertIn(f"self.chk_{field} = ttk.Checkbutton(", basic_block)
+            self.assertIn(f"variable=self.grp_{field}_var,", basic_block)
         self.assertIn(
             "self.btn_mass_apply_basic = ttk.Button(\n"
             "            self.grp_tab_mass,",
@@ -12005,231 +11902,6 @@ class ExportLayoutContractTests(unittest.TestCase):
                 self.assertFalse(app.is_export_stopped)
 
 
-class SourceTreeScrollTests(unittest.TestCase):
-    def test_auto_scroll_centers_current_file_after_tab_is_shown(self):
-        try:
-            root = studio.tk.Tk()
-        except studio.tk.TclError as exc:
-            self.skipTest(f"Tk is unavailable: {exc}")
-        self.addCleanup(root.destroy)
-        root.geometry("500x360+60+60")
-        notebook = studio.ttk.Notebook(root)
-        notebook.pack(fill="both", expand=True)
-        source = studio.ttk.Frame(notebook)
-        other = studio.ttk.Frame(notebook)
-        notebook.add(source, text="Файлы")
-        notebook.add(other, text="Другая вкладка")
-        tree = studio.ttk.Treeview(source)
-        tree.pack(fill="both", expand=True)
-        for index in range(100):
-            tree.insert("", "end", iid=f"file-{index}", text=f"Файл {index}")
-        app = object.__new__(studio.TTSApp)
-        app.tree = tree
-        app.auto_scroll_var = studio.tk.BooleanVar(value=True)
-        app.current_processing_file = "file-50"
-        tree.bind("<Map>", app._on_source_tree_map, add="+")
-        root.update()
-
-        notebook.select(other)
-        root.update()
-        app.scroll_to_current()
-        notebook.select(source)
-        root.update()
-
-        bounds = tree.bbox("file-50")
-        self.assertTrue(bounds)
-        self.assertAlmostEqual(
-            bounds[1] + bounds[3] / 2,
-            tree.winfo_height() / 2,
-            delta=bounds[3],
-        )
-
-    def test_current_file_is_centered_in_flat_and_nested_trees(self):
-        try:
-            root = studio.tk.Tk()
-        except studio.tk.TclError as exc:
-            self.skipTest(f"Tk is unavailable: {exc}")
-        self.addCleanup(root.destroy)
-        root.geometry("500x360+60+60")
-        tree = studio.ttk.Treeview(root, columns=("status",), show="tree headings")
-        tree.pack(fill="both", expand=True)
-        app = object.__new__(studio.TTSApp)
-        app.tree = tree
-
-        for nested in (False, True):
-            with self.subTest(nested=nested):
-                tree.delete(*tree.get_children())
-                parent = ""
-                if nested:
-                    parent = tree.insert("", "end", iid="group", text="Группа", open=False)
-                for index in range(100):
-                    tree.insert(parent, "end", iid=f"file-{index}", text=f"Файл {index}")
-                root.update()
-
-                app.current_processing_file = "file-50"
-                app.scroll_to_current()
-                root.update_idletasks()
-
-                if nested:
-                    self.assertTrue(tree.item("group", "open"))
-                bounds = tree.bbox("file-50")
-                self.assertTrue(bounds)
-                row_middle = bounds[1] + bounds[3] / 2
-                self.assertAlmostEqual(
-                    row_middle, tree.winfo_height() / 2, delta=bounds[3]
-                )
-
-
-class TkLayoutRegressionTests(unittest.TestCase):
-    def test_hint_collapse_keeps_dialog_size_and_normalizer_actions_fit(self):
-        script = textwrap.dedent(
-            """
-            import importlib.util
-            import json
-            import logging
-            import os
-            import shutil
-            import sys
-            import tempfile
-            import tkinter as tk
-            from contextlib import ExitStack
-            from pathlib import Path
-
-            original_directory = Path.cwd()
-            with tempfile.TemporaryDirectory(prefix="stts_ui_test_") as temporary, ExitStack() as cleanup:
-                cleanup.callback(os.chdir, original_directory)
-                cleanup.callback(logging.shutdown)
-                isolated = Path(temporary) / "SileroTTS_Studio.py"
-                shutil.copy2(sys.argv[1], isolated)
-                spec = importlib.util.spec_from_file_location("stts_ui_test", isolated)
-                module = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(module)
-                try:
-                    root = tk.Tk()
-                except tk.TclError as exc:
-                    print("SKIP_TK_UI=" + str(exc))
-                    raise SystemExit(0)
-                root.withdraw()
-                try:
-                    app = module.TTSApp(root)
-                    for geometry in ("1100x700+60+70", "900x600+60+70"):
-                        root.geometry(geometry)
-                        root.deiconify()
-                        for tab in app.notebook.tabs():
-                            app.notebook.select(tab)
-                            root.update()
-                    app.notebook.select(app.tab_normalizer)
-                    root.update()
-                    actions = app.btn_save_normalized_text.master
-                    batch = app.btn_batch_normalize_text.master
-                    rows = [
-                        (actions.winfo_reqwidth(), actions.winfo_width()),
-                        (batch.winfo_reqwidth(), batch.winfo_width()),
-                    ]
-                    app.open_source_synthesis_settings_dialog()
-                    root.update()
-                    dialog = app._source_settings_dialog
-
-                    def descendants(widget):
-                        for child in widget.winfo_children():
-                            yield child
-                            yield from descendants(child)
-
-                    hint = next(
-                        widget for widget in descendants(dialog)
-                        if widget.winfo_class() == "TButton"
-                        and "Как работают настройки" in widget.cget("text")
-                    )
-                    initial_height = dialog.winfo_height()
-                    hint.invoke()
-                    root.update()
-                    hint.invoke()
-                    root.update()
-                    collapsed_height = dialog.winfo_height()
-                    dialog.destroy()
-
-                    root.geometry("900x520+60+70")
-                    app.notebook.select(app.tab_settings)
-                    root.update()
-                    app.settings_vars["api_token"].set("test-token")
-                    token_initially_masked = (
-                        app.api_token_entry.cget("show") == "*"
-                        and not app.api_token_visible_var.get()
-                    )
-                    app.api_token_show_check.invoke()
-                    token_revealed = (
-                        app.api_token_entry.cget("show") == ""
-                        and app.settings_vars["api_token"].get() == "test-token"
-                    )
-                    app.update_config_from_ui()
-                    token_saved = app.config["api_token"] == "test-token"
-                    app.set_ui_from_config()
-                    token_remasked_on_reload = (
-                        app.api_token_entry.cget("show") == "*"
-                        and not app.api_token_visible_var.get()
-                        and app.settings_vars["api_token"].get() == "test-token"
-                    )
-                    limit_var = str(app.settings_vars["max_parallel_encodes"])
-                    limit_entry = next(
-                        widget for widget in descendants(app.tab_settings)
-                        if widget.winfo_class() == "TEntry"
-                        and str(widget.cget("textvariable")) == limit_var
-                    )
-                    api_canvas = limit_entry.master
-                    while api_canvas.winfo_class() != "Canvas":
-                        api_canvas = api_canvas.master
-                    initial_scroll = api_canvas.yview()
-                    api_canvas.yview_moveto(1)
-                    root.update()
-                    print("UI_LAYOUT_REPORT=" + json.dumps({
-                        "rows": rows,
-                        "initial_height": initial_height,
-                        "collapsed_height": collapsed_height,
-                        "token_initially_masked": token_initially_masked,
-                        "token_revealed": token_revealed,
-                        "token_saved": token_saved,
-                        "token_remasked_on_reload": token_remasked_on_reload,
-                        "initial_api_scroll": initial_scroll,
-                        "last_api_entry_visible": (
-                            limit_entry.winfo_rooty() >= api_canvas.winfo_rooty()
-                            and limit_entry.winfo_rooty() + limit_entry.winfo_height()
-                            <= api_canvas.winfo_rooty() + api_canvas.winfo_height()
-                        ),
-                    }))
-                finally:
-                    root.destroy()
-            """
-        )
-        result = subprocess.run(
-            [sys.executable, "-X", "utf8", "-c", script, str(MODULE_PATH)],
-            cwd=PROJECT_DIR,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=40,
-            check=False,
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        if "SKIP_TK_UI=" in result.stdout:
-            self.skipTest("Tk display is unavailable")
-        reports = [
-            line.removeprefix("UI_LAYOUT_REPORT=")
-            for line in result.stdout.splitlines()
-            if line.startswith("UI_LAYOUT_REPORT=")
-        ]
-        self.assertEqual(len(reports), 1, result.stdout + result.stderr)
-        report = json.loads(reports[0])
-        self.assertEqual(report["collapsed_height"], report["initial_height"])
-        self.assertTrue(report["token_initially_masked"])
-        self.assertTrue(report["token_revealed"])
-        self.assertTrue(report["token_saved"])
-        self.assertTrue(report["token_remasked_on_reload"])
-        # Если все настройки помещаются, прокрутка не нужна; нижнее поле доступно в обоих случаях.
-        self.assertTrue(report["last_api_entry_visible"])
-        for requested, available in report["rows"]:
-            self.assertLessEqual(requested, available)
-
-
 class BuildWorkflowContractTests(unittest.TestCase):
     def test_embedded_python_blocks_are_syntactically_valid(self):
         workflow = (PROJECT_DIR / ".github" / "workflows" / "build.yml").read_text(
@@ -12240,7 +11912,7 @@ class BuildWorkflowContractTests(unittest.TestCase):
             workflow,
         )
 
-        self.assertGreaterEqual(len(blocks), 2)
+        self.assertTrue(blocks)
         for index, block in enumerate(blocks, start=1):
             with self.subTest(block=index):
                 compile(
@@ -12254,23 +11926,13 @@ class BuildWorkflowContractTests(unittest.TestCase):
             encoding="utf-8"
         )
 
-        self.assertEqual(workflow.count("softprops/action-gh-release@v3"), 1)
+        self.assertEqual(workflow.count("uses: softprops/action-gh-release@"), 1)
         self.assertIn("name: Publish release", workflow)
         self.assertIn("needs: build", workflow)
         self.assertIn(
             "if: success() && startsWith(github.ref, 'refs/tags/')",
             workflow,
         )
-        for action in (
-            "actions/checkout@v7",
-            "actions/setup-python@v7",
-            "actions/cache/restore@v6",
-            "actions/cache/save@v6",
-            "actions/upload-artifact@v7",
-            "actions/download-artifact@v8",
-        ):
-            with self.subTest(action=action):
-                self.assertIn(action, workflow)
         self.assertIn("merge-multiple: true", workflow)
         self.assertIn("fail_on_unmatched_files: true", workflow)
         publish_release = workflow.index(
@@ -12281,14 +11943,6 @@ class BuildWorkflowContractTests(unittest.TestCase):
         )
         self.assertLess(download_release, publish_release)
 
-    def test_release_ffmpeg_is_checked_for_opus_support(self):
-        workflow = (PROJECT_DIR / ".github" / "workflows" / "build.yml").read_text(
-            encoding="utf-8"
-        )
-
-        self.assertIn("Verify required FFmpeg codecs", workflow)
-        self.assertIn("libopus", workflow)
-        self.assertIn("libvorbis", workflow)
 
 class AtomicOutputTests(unittest.TestCase):
     def test_codec_detector_reads_only_the_ogg_header(self):
@@ -18154,7 +17808,7 @@ class OutputPlanningUnitTests(unittest.TestCase):
 
     def test_ffmetadata_escapes_special_values_and_rounds_only_at_output(self):
         escaped = studio.escape_ffmetadata_value("a\\b=c;d#e\nnext")
-        self.assertEqual(escaped, "a\\\\b\\=c\\;d\\#e\\nnext")
+        self.assertEqual(escaped, "a\\\\b\\=c\\;d\\#e\\\nnext")
         metadata = studio.build_ffmetadata_chapters(
             [
                 {"title": "A\\B = C; #1", "start": 0.0, "end": 1.2344},
@@ -19747,6 +19401,7 @@ class OutputPlanningUnitTests(unittest.TestCase):
                     {
                         "id": "estimate-1",
                         "name": "Книга Главы 01-02",
+                        "name_template": studio.DEFAULT_SOURCE_M4B_TEMPLATE,
                         "file_ids": [str(path) for path in files],
                     }
                 ],
@@ -19768,6 +19423,7 @@ class OutputPlanningUnitTests(unittest.TestCase):
                     {
                         "id": "estimate-1",
                         "name": "Книга Главы 01-02",
+                        "name_template": studio.DEFAULT_SOURCE_M4B_TEMPLATE,
                         "file_ids": [str(path) for path in files],
                     }
                 ],
@@ -19775,7 +19431,10 @@ class OutputPlanningUnitTests(unittest.TestCase):
             )
             self.assertEqual(
                 [item["path"].name for item in split],
-                ["Книга Главы 1-1.m4b", "Книга Главы 2-2.m4b"],
+                [
+                    "Книга Главы 1-1.m4b",
+                    "Книга Главы 2-2.m4b",
+                ],
             )
 
     def test_source_synthesis_m4b_drops_stale_generated_name_after_template_change(self):

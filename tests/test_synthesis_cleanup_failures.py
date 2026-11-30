@@ -78,6 +78,38 @@ class SynthesisCleanupFailureTests(unittest.TestCase):
     def copied_audio(source, destination, **_kwargs):
         return shutil.copyfile(source, destination)
 
+    def test_uncached_speech_is_prepared_and_published_on_the_session_volume(self):
+        processor = self.processor("disabled")
+        replace = studio.os.replace
+
+        def same_volume_replace(source, destination):
+            self.assertEqual(Path(source).parent, studio.SESSION_TEMP_DIR)
+            self.assertEqual(Path(destination).parent, studio.SESSION_TEMP_DIR)
+            return replace(source, destination)
+
+        with (
+            mock.patch.object(studio, "_prepare_api_audio_file", side_effect=self.copied_audio),
+            mock.patch.object(studio.os, "replace", side_effect=same_volume_replace) as publication,
+        ):
+            speech, success = processor.synthesize_sentence("Глава.", "Глава.")
+        self.assertTrue(success)
+        self.assertEqual(speech.read_bytes(), self.audio)
+        self.assertEqual(publication.call_count, 1)
+        self.assertEqual(processor.session.post.call_count, 1)
+
+    def test_missing_txt_reports_the_same_completion_signature_as_a_readable_file(self):
+        processor = self.processor("disabled")
+        events = []
+        with self.assertLogs(level="ERROR"):
+            result = processor.process_text_file(
+                self.root / "missing.txt", return_audio_files=True,
+                completion_callback=lambda name, status: events.append((name, status)),
+            )
+        self.assertEqual(events, [("missing.txt", "error")])
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["audio_files"], [])
+        processor.session.post.assert_not_called()
+
     def fail_temp_cleanup(self, candidate, *args, **kwargs):
         if candidate.name.startswith("temp_"):
             raise PermissionError("temporary audio busy")

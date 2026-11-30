@@ -329,7 +329,9 @@ class CacheBackupPolicyTests(unittest.TestCase):
         with mock.patch.object(studio, "create_cache_index_backup", side_effect=AssertionError("implicit backup")):
             studio.clear_cache_storage(self.cache)
         self.assertFalse(owned.exists())
-        self.assertFalse(self.main.exists())
+        self.assertEqual(json.loads(self.main.read_text(encoding="utf-8")), {})
+        self.assertEqual(json.loads(self.main.with_suffix(".json.bak").read_text(encoding="utf-8")), {})
+        self.assertEqual(studio.get_active_cache_backend(self.cache), "json")
         self.assertEqual(unknown.read_bytes(), b"user")
         self.assertEqual(glossary.read_text(), '{"x":"y"}')
         self.assertEqual({path.name: path.read_bytes() for path in self.safety_files()}, previous)

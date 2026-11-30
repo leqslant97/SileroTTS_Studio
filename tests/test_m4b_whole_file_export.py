@@ -20,6 +20,7 @@ import wave
 MODULE_NAME = "silero_tts_studio_under_test"
 if MODULE_NAME not in sys.modules:
     _import_directory = tempfile.TemporaryDirectory(prefix="whole-m4b-studio-import-")
+    atexit.register(_import_directory.cleanup)
     _module_path = Path(_import_directory.name) / "SileroTTS_Studio.py"
     _module_path.write_bytes(
         (Path(__file__).resolve().parents[1] / "SileroTTS_Studio.py").read_bytes()

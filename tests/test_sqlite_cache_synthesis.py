@@ -314,8 +314,8 @@ class SQLiteSynthesisTests(unittest.TestCase):
         processor = self.processor(max_retries=3)
         real_publish = processor.cache.publish_audio
 
-        def publish_then_raise(key, prepared, metadata):
-            published = real_publish(key, prepared, metadata)
+        def publish_then_raise(key, prepared, metadata, **publication_options):
+            published = real_publish(key, prepared, metadata, **publication_options)
             raise studio.CachePublicationError("commit reply lost", key=key, published_path=published)
 
         with mock.patch.object(processor.cache, "publish_audio", side_effect=publish_then_raise):

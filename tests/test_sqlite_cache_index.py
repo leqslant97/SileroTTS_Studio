@@ -226,6 +226,29 @@ class SQLiteCacheIndexTests(unittest.TestCase):
         self.assertEqual(self.raw_count(), 2)
         self.assertLessEqual(index._pending_bytes, 300)
 
+    def test_checkpoint_error_keeps_index_usable_until_close_is_retried(self):
+        class FailFirstCheckpoint(sqlite3.Connection):
+            fail_checkpoint = True
+
+            def execute(self, sql, *args):
+                if self.fail_checkpoint and sql == "PRAGMA wal_checkpoint(TRUNCATE)":
+                    self.fail_checkpoint = False
+                    raise sqlite3.OperationalError("checkpoint failed")
+                return super().execute(sql, *args)
+
+        connect = sqlite3.connect
+        with mock.patch.object(studio.sqlite3, "connect",
+                               side_effect=lambda *a, **kw: connect(*a, factory=FailFirstCheckpoint, **kw)):
+            index = self.index()
+        index.upsert("a", {"value": 1})
+        with self.assertRaisesRegex(sqlite3.OperationalError, "checkpoint failed"):
+            index.close()
+        self.assertEqual(index.get("a"), {"value": 1})
+        index.upsert("b", {"value": 2})
+        index.close()
+        self.assertFalse(index._worker.is_alive())
+        self.assertEqual(self.index().get("b"), {"value": 2})
+
     def test_invalid_and_oversized_payloads_fail_before_mutation(self):
         index = self.index(max_record_bytes=64, max_pending_bytes=100)
         invalid = ({1: "x"}, {"x": (1, 2)}, {"x": float("nan")}, {"x": object()}, {"x": "a" * 100})
