@@ -16292,9 +16292,11 @@ def _export_m4b_ffmpeg(
                 include_track=include_track_metadata,
             )
         )
+        # В FFmetadata продолжение значения требует LF сразу после обратного слеша.
         metadata_path.write_text(
             build_ffmetadata_chapters(timeline, metadata=ffmetadata_tags),
             encoding="utf-8",
+            newline="\n",
         )
 
         command = [
@@ -24852,15 +24854,28 @@ class BookExtractor:
             recover=True,
         )
         _fb2_root = _lxml_etree.fromstring(raw_fb2, parser=_fb2_parser)
-        # При достижении лимита libxml recover возвращает лишь начало книги.
-        if any(error.type == _lxml_etree.ErrorTypes.ERR_RESOURCE_LIMIT
-               for error in _fb2_parser.error_log):
-            raise ValueError("FB2 превышает безопасные ограничения XML-парсера")
+
+        def check_xml_limits(errors):
+            # В старых libxml2 пределы и исправляемая разметка делят INTERNAL_ERROR.
+            for error in errors:
+                if error.type == _lxml_etree.ErrorTypes.ERR_RESOURCE_LIMIT or (
+                    error.type == _lxml_etree.ErrorTypes.ERR_INTERNAL_ERROR
+                    and any(marker in error.message.lower() for marker in (
+                        "excessive depth", "huge input lookup",
+                        "huge text node", "resource limit",
+                    ))
+                ):
+                    raise ValueError("FB2 превышает безопасные ограничения XML-парсера")
+
+        # При достижении лимита recover возвращает лишь начало книги.
+        check_xml_limits(_fb2_parser.error_log)
         if _fb2_root is None:
             raise ValueError("В FB2 нет корневого XML-элемента")
         # Второму разбору передаём только очищенное дерево без DTD. Ошибку
         # защищённого парсера нельзя обходить повторным разбором исходных байтов.
         soup = BeautifulSoup(_lxml_etree.tostring(_fb2_root, encoding="utf-8"), 'xml')
+        # BeautifulSoup использует feed(), у которого отдельный журнал ошибок.
+        check_xml_limits(soup.builder.parser.feed_error_log)
 
         chapters = []
         author = ""
