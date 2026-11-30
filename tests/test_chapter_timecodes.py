@@ -10,7 +10,7 @@ import wave
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
-from test_regressions import studio
+from test_regressions import audio_file_snapshot, studio
 
 
 class ChapterTimecodeTests(unittest.TestCase):
@@ -220,7 +220,7 @@ class ChapterTimecodeAudioTests(unittest.TestCase):
     def test_old_m4b_can_restore_txt_from_embedded_chapters_without_reencoding(self):
         out = self.root / "Старый том.m4b"
         studio._export_m4b_ffmpeg(self.sources, out, chapters=[{"title": p.stem, "duration": 0} for p in self.sources], pause_ms=125)
-        before = out.read_bytes(), out.stat()
+        before = audio_file_snapshot(out)
         self.assertIsNone(studio.load_timecode_timeline(out))
         with mock.patch.object(studio, "_export_m4b_ffmpeg", side_effect=AssertionError("reencoding forbidden")):
             result = studio.refresh_timecodes_file(out, self.options)
@@ -232,7 +232,7 @@ class ChapterTimecodeAudioTests(unittest.TestCase):
             self.assertAlmostEqual(float(row[1]), chapter["start"], delta=.001)
             self.assertAlmostEqual(float(row[2]), chapter["end"], delta=.001)
             self.assertEqual(row[3], chapter["title"])
-        self.assertEqual(before, (out.read_bytes(), out.stat()))
+        self.assertEqual(before, audio_file_snapshot(out))
 
     def test_restored_opus_txt_keeps_measured_speed_and_effect_boundaries(self):
         out = self.root / "Обработанная книга.opus"
@@ -242,11 +242,11 @@ class ChapterTimecodeAudioTests(unittest.TestCase):
         txt = studio.timecode_output_path(out, self.options)
         expected = txt.read_bytes()
         txt.unlink()
-        before = out.read_bytes(), out.stat()
+        before = audio_file_snapshot(out)
         result = studio.refresh_timecodes_file(out, self.options)
         self.assertNotIn("error", result)
         self.assertEqual(txt.read_bytes(), expected)
-        self.assertEqual(before, (out.read_bytes(), out.stat()))
+        self.assertEqual(before, audio_file_snapshot(out))
 
     def test_audio_is_complete_when_txt_publish_fails(self):
         out=self.root / "audio.mp3";result={}
