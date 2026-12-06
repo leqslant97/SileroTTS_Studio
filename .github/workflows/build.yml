@@ -28,9 +28,6 @@ env:
   # Закреплённая ревизия homebrew/core входит в ключ кэша Intel-окружения.
   MACOS_INTEL_BREW_VERSION: "7.0.7"
   MACOS_INTEL_CORE_REVISION: "146dcd3798d82b3e916ae27a08956e8ca4e08715"
-  # На ARM64 macOS страница определения последнего релиза FFmpeg иногда
-  # возвращает пустой результат, поэтому версию задаём явно.
-  MACOS_ARM_FFMPEG_VERSION: "9.1"
   # Версия совпадает с FFmpeg/FFprobe в техническом архиве и входит в ключ кэша.
   MACOS_INTEL_FFMPEG_VERSION: "9.0.2"
   # После истечения Actions Cache этот архив позволяет восстановить проверенное
@@ -489,11 +486,28 @@ jobs:
         if: runner.os != 'macOS'
         uses: AnimMouse/setup-ffmpeg@v1
 
-      - name: Set up FFmpeg on Apple Silicon
+      - name: Set up FFmpeg and FFprobe on Apple Silicon
         if: runner.os == 'macOS' && matrix.target_arch == 'arm64'
-        uses: AnimMouse/setup-ffmpeg@v1
-        with:
-          version: ${{ env.MACOS_ARM_FFMPEG_VERSION }}
+        shell: bash
+        run: |
+          tools_dir="$RUNNER_TEMP/ffmpeg-arm64"
+          mkdir -p "$tools_dir"
+          cd "$tools_dir"
+          base_url="https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1"
+          for tool in ffmpeg ffprobe; do
+            curl --fail --silent --show-error --location --retry 3 \
+              "$base_url/$tool.zip" -o "$tool.zip"
+          done
+          shasum -a 256 --check <<'SHA256'
+          1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1  ffmpeg.zip
+          6ef2df5f575042923a28537ab37adf936f28bf3e7b85de23a1447ed447ec1dbd  ffprobe.zip
+          SHA256
+          for tool in ffmpeg ffprobe; do
+            unzip -p "$tool.zip" "$tool" > "$tool"
+            chmod +x "$tool"
+            "./$tool" -version
+          done
+          echo "$tools_dir" >> "$GITHUB_PATH"
 
       - name: Set up Intel FFmpeg and FFprobe
         if: runner.os == 'macOS' && matrix.target_arch == 'x86_64' && steps.intel-ffmpeg.outputs.cache-hit != 'true' && steps.intel-release.outputs.ffmpeg-restored != 'true'
