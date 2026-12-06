@@ -28,6 +28,9 @@ env:
   # Закреплённая ревизия homebrew/core входит в ключ кэша Intel-окружения.
   MACOS_INTEL_BREW_VERSION: "7.0.7"
   MACOS_INTEL_CORE_REVISION: "146dcd3798d82b3e916ae27a08956e8ca4e08715"
+  # На ARM64 macOS страница определения последнего релиза FFmpeg иногда
+  # возвращает пустой результат, поэтому версию задаём явно.
+  MACOS_ARM_FFMPEG_VERSION: "9.1"
   # Версия совпадает с FFmpeg/FFprobe в техническом архиве и входит в ключ кэша.
   MACOS_INTEL_FFMPEG_VERSION: "9.0.2"
   # После истечения Actions Cache этот архив позволяет восстановить проверенное
@@ -483,8 +486,14 @@ jobs:
           python -m pip install -r requirements-release.txt
 
       - name: Set up FFmpeg
-        if: runner.os != 'macOS' || matrix.target_arch != 'x86_64'
+        if: runner.os != 'macOS'
         uses: AnimMouse/setup-ffmpeg@v1
+
+      - name: Set up FFmpeg on Apple Silicon
+        if: runner.os == 'macOS' && matrix.target_arch == 'arm64'
+        uses: AnimMouse/setup-ffmpeg@v1
+        with:
+          version: ${{ env.MACOS_ARM_FFMPEG_VERSION }}
 
       - name: Set up Intel FFmpeg and FFprobe
         if: runner.os == 'macOS' && matrix.target_arch == 'x86_64' && steps.intel-ffmpeg.outputs.cache-hit != 'true' && steps.intel-release.outputs.ffmpeg-restored != 'true'
