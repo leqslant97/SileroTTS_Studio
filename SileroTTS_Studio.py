@@ -64,7 +64,7 @@ def _resolve_external_binary(bin_name):
 
 
 def _resolve_macos_popen_command(command, *, shell=False):
-    """Даёт posix_spawn абсолютный executable даже для ``ffprobe``/``pbcopy``."""
+    """Подставляет абсолютный путь к программе для posix_spawn."""
     if shell or command is None:
         return command
 
@@ -3664,6 +3664,7 @@ def compact_export_output_target(
     apply_effects=False,
     effects=None,
     m4b_bitrate="64k",
+    m4b_template=DEFAULT_EXPORT_M4B_TEMPLATE,
     m4b_max_duration_seconds=0,
     m4b_max_chapters=0,
 ):
@@ -3672,7 +3673,8 @@ def compact_export_output_target(
     Цель не предназначена для сохранения в библиотеке: она позволяет пустому
     набору выходов использовать тот же планировщик, проверку путей и пул групп,
     что и явно настроенный набор. M4B всегда объединяет главы и не наследует
-    эффекты, недоступные для его временной шкалы.
+    эффекты, недоступные для его временной шкалы. Шаблон M4B сохраняется в цели
+    как снимок общего поля быстрого экспорта.
     """
     fmt = str(output_format or "").strip().lower()
     is_m4b = fmt == "m4b"
@@ -3681,6 +3683,7 @@ def compact_export_output_target(
         bitrate=str(m4b_bitrate if is_m4b else bitrate),
         sample_rate=str(sample_rate),
         channels=str(channels),
+        filename_template=str(m4b_template or "").strip() if is_m4b else "",
         apply_effects=bool(apply_effects) and not is_m4b,
         effects=copy.deepcopy(effects or {}),
         max_duration_seconds=(m4b_max_duration_seconds if is_m4b else 0),
@@ -8788,14 +8791,25 @@ def _template_basename(rendered, extension):
 
 
 def _effective_export_m4b_template(target_template, global_template):
-    """Отдаёт приоритет явному шаблону цели, иначе наследует общее поле.
+    """Сохраняет пустое имя цели; отсутствующее поле наследует общее.
 
-    Если оба поля пустые, используется имя группы, а для нескольких
-    частей добавляется ``Часть N``.
+    Пустая строка использует имя группы, а для нескольких частей добавляется
+    ``Часть N``. ``None`` означает старую цель без собственного поля имени.
     """
-    target = str(target_template or "").strip()
-    global_value = str(global_template or "").strip()
-    return target or global_value
+    value = global_template if target_template is None else target_template
+    return str(value or "").strip()
+
+
+def _normalize_export_output_target(target, global_template=DEFAULT_EXPORT_M4B_TEMPLATE):
+    """Фиксирует унаследованное имя старой M4B-цели до общей нормализации."""
+    if isinstance(target, OutputTarget):
+        target = target.to_dict()
+    if isinstance(target, dict) and str(target.get("format", "")).strip().lower() == "m4b":
+        target = dict(target)
+        target["filename_template"] = _effective_export_m4b_template(
+            target.get("filename_template"), global_template,
+        )
+    return normalize_output_target(target)
 
 
 def _m4b_template_needs_part_suffix(
@@ -8890,6 +8904,8 @@ def plan_export_target_paths(
     Возвращает кортеж словарей ``{target, item_id, path, kind, part}``.
     Совпавшие имена M4B получают первый свободный суффикс «Часть N»;
     остальные совпадения отклоняются без различия регистра.
+    Пустое поле имени цели M4B использует имя группы. Отсутствующее поле
+    старой цели наследует ``m4b_template`` до нормализации.
     Планировщик не читает аудио и не создаёт каталогов, поэтому его можно
     безопасно вызывать из UI до
     блокировки окна. Длительность виртуальной главы берётся из её границ.
@@ -8924,7 +8940,7 @@ def plan_export_target_paths(
         else:
             prepared_targets.append(raw_target)
     normalized_targets = plan_output_targets(
-        prepared_targets,
+        [_normalize_export_output_target(target, m4b_template) for target in prepared_targets],
         base_dir,
         legacy_single_dir=base_dir,
     )
@@ -13894,7 +13910,7 @@ def _probe_audio_stream_profile(path):
         # заголовки Vorbis/Opus, не передавая сами бинарные данные в Python.
         "-show_data", "-show_data_hash", "sha256",
         "-of", "json",
-        str(Path(path)),
+        str(Path(path).resolve()),
     ]
     try:
         completed = subprocess.run(
@@ -15416,7 +15432,7 @@ def _probe_audio_duration(path):
             [
                 get_ffprobe_path(), "-v", "error", "-select_streams", "a:0",
                 "-show_entries", "format=duration:stream=duration",
-                "-of", "json", str(Path(path)),
+                "-of", "json", str(Path(path).resolve()),
             ],
             check=True,
             stdin=subprocess.DEVNULL,
@@ -15821,7 +15837,7 @@ def probe_m4b_chapters(path, *, timeout=30):
         "-show_format",
         "-show_chapters",
         "-show_streams",
-        str(source),
+        str(source.resolve()),
     ]
     # FFprobe выводит JSON в UTF-8 независимо от системной кодировки Windows.
     try:
@@ -19208,7 +19224,9 @@ def normalize_config(config):
         for raw_target in raw_targets:
             try:
                 normalized["export_targets"].append(
-                    normalize_output_target(raw_target)
+                    _normalize_export_output_target(
+                        raw_target, normalized.get("export_m4b_template", DEFAULT_EXPORT_M4B_TEMPLATE),
+                    )
                 )
             except (TypeError, ValueError) as exc:
                 logging.warning("Некорректная цель набора вывода пропущена: %s", exc)
@@ -24646,6 +24664,55 @@ class BookExtractor:
     """Утилита для извлечения текста из различных форматов книг (EPUB, FB2, DOCX)."""
 
     SUPPORTED_EXTENSIONS = {".epub", ".fb2", ".docx", ".txt"}
+    MAX_ZIP_MEMBERS = 10000
+    MAX_ZIP_MEMBER_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
+    MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
+    MAX_ZIP_COMPRESSION_RATIO = 200.0
+    MIN_ZIP_RATIO_CHECK_BYTES = 1024 * 1024
+
+    @classmethod
+    def _validate_zip_book_archive(cls, filepath, *, label="ZIP-архив"):
+        """Проверяет метаданные ZIP до распаковки EPUB/DOCX (защита от zip-бомб)."""
+        if not isinstance(filepath, (str, os.PathLike)):
+            return
+        try:
+            path_obj = Path(filepath)
+            if not path_obj.is_file():
+                return
+        except (OSError, TypeError, ValueError):
+            return
+        try:
+            with zipfile.ZipFile(path_obj, "r") as zf:
+                infos = zf.infolist()
+                if len(infos) > cls.MAX_ZIP_MEMBERS:
+                    raise ValueError(
+                        f"{label} содержит слишком много элементов "
+                        f"({len(infos)} > {cls.MAX_ZIP_MEMBERS})."
+                    )
+                total_uncompressed = 0
+                for info in infos:
+                    uncompressed = int(getattr(info, "file_size", 0) or 0)
+                    compressed = int(getattr(info, "compress_size", 0) or 0)
+                    if uncompressed > cls.MAX_ZIP_MEMBER_UNCOMPRESSED_BYTES:
+                        raise ValueError(
+                            f"Элемент '{info.filename}' в {label} превышает "
+                            f"допустимый размер ({uncompressed} байт)."
+                        )
+                    if uncompressed >= cls.MIN_ZIP_RATIO_CHECK_BYTES:
+                        if compressed <= 0 or (uncompressed / compressed) > cls.MAX_ZIP_COMPRESSION_RATIO:
+                            raise ValueError(
+                                f"Подозрительная степень сжатия элемента "
+                                f"'{info.filename}' в {label}."
+                            )
+                    total_uncompressed += uncompressed
+                    if total_uncompressed > cls.MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES:
+                        raise ValueError(
+                            f"Суммарный размер распакованных данных {label} "
+                            f"превышает лимит ({cls.MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES} байт)."
+                        )
+        except zipfile.BadZipFile:
+            # Пусть ebooklib/python-docx выдаст привычную диагностику для повреждённого файла.
+            return
 
     @staticmethod
     def _clean_html_text(soup, block_tags):
@@ -24716,6 +24783,7 @@ class BookExtractor:
 
     @staticmethod
     def extract_epub(filepath):
+        BookExtractor._validate_zip_book_archive(filepath, label="EPUB")
         book = epub.read_epub(str(filepath))
         chapters = []
         author = ""
@@ -24930,6 +24998,7 @@ class BookExtractor:
 
     @staticmethod
     def extract_docx(filepath):
+        BookExtractor._validate_zip_book_archive(filepath, label="DOCX")
         doc = docx.Document(filepath)
         chapters = []
         current_title = "Вступление"
@@ -26572,19 +26641,41 @@ class TTSApp:
         if not isinstance(widget, (tk.Text, tk.Entry, ttk.Entry)):
             return "break"
 
-        try:
-            clipboard_text = self.root.clipboard_get()
-        except Exception:
-            clipboard_text = ""
-        if not clipboard_text and sys.platform == "darwin":
+        clipboard_text = ""
+        use_pbpaste_first = (
+            sys.platform == "darwin"
+            and isinstance(getattr(self, "root", None), tk.Misc)
+        )
+        if use_pbpaste_first:
             try:
                 clipboard_text = subprocess.check_output(
                     ["/usr/bin/pbpaste"],
-                    text=True,
+                    encoding="utf-8",
+                    env={**os.environ, "LC_ALL": "en_US.UTF-8"},
                     stderr=subprocess.DEVNULL,
                 )
             except Exception:
                 clipboard_text = ""
+            if not clipboard_text:
+                try:
+                    clipboard_text = self.root.clipboard_get()
+                except Exception:
+                    clipboard_text = ""
+        else:
+            try:
+                clipboard_text = self.root.clipboard_get()
+            except Exception:
+                clipboard_text = ""
+            if not clipboard_text and sys.platform == "darwin":
+                try:
+                    clipboard_text = subprocess.check_output(
+                        ["/usr/bin/pbpaste"],
+                        encoding="utf-8",
+                        env={**os.environ, "LC_ALL": "en_US.UTF-8"},
+                        stderr=subprocess.DEVNULL,
+                    )
+                except Exception:
+                    clipboard_text = ""
         if not clipboard_text:
             return "break"
 
@@ -27232,7 +27323,8 @@ class TTSApp:
             targets = [dict(item) for item in resolved_targets if item["format"] == "m4b"] or None
         preview_target = dict(target or {"format": fmt, "assembly_mode": "inherit"})
         preview_target["format"] = fmt
-        preview_target["filename_template"] = ""
+        if target is not None:
+            preview_target["filename_template"] = ""
         try:
             duration_limit = float(current_value(
                 "export_m4b_hours_var", "export_m4b_max_duration_hours", 0
@@ -29045,52 +29137,17 @@ class TTSApp:
             if not isinstance(w, (tk.Text, tk.Entry, ttk.Entry)):
                 return
 
-        # Вставка (⌘V) с автоматическим декодированием кириллицы и путей Finder
+        # Вставка (⌘V) также обрабатывает пути Finder.
         if kc == 9 or char in ('v', 'м', '\x16'):
             return self._paste_clipboard_once(event)
 
-        # Копирование (⌘C)
+        # Tk передаёт выделение в системный буфер macOS в Unicode.
         elif kc == 8 or char in ('c', 'с', '\x03'):
-            try:
-                text_to_copy = ""
-                if isinstance(w, tk.Text) and w.tag_ranges(tk.SEL):
-                    text_to_copy = w.get(tk.SEL_FIRST, tk.SEL_LAST)
-                elif isinstance(w, (ttk.Entry, tk.Entry)) and w.selection_present():
-                    text_to_copy = w.selection_get()
-
-                if text_to_copy:
-                    self.root.clipboard_clear()
-                    self.root.clipboard_append(text_to_copy)
-                    try:
-                        p = subprocess.Popen(["pbcopy"], stdin=subprocess.PIPE, text=True)
-                        p.communicate(input=text_to_copy)
-                    except (OSError, subprocess.SubprocessError) as exc:
-                        logging.debug("pbcopy недоступен: %s", exc)
-            except (tk.TclError, AttributeError) as exc:
-                logging.debug("Ошибка копирования в буфер macOS: %s", exc)
+            w.event_generate("<<Copy>>")
             return "break"
 
-        # Вырезание (⌘X)
         elif kc == 7 or char in ('x', 'ч', '\x18'):
-            try:
-                text_to_copy = ""
-                if isinstance(w, tk.Text) and w.tag_ranges(tk.SEL):
-                    text_to_copy = w.get(tk.SEL_FIRST, tk.SEL_LAST)
-                    w.delete(tk.SEL_FIRST, tk.SEL_LAST)
-                elif isinstance(w, (ttk.Entry, tk.Entry)) and w.selection_present():
-                    text_to_copy = w.selection_get()
-                    w.delete(tk.SEL_FIRST, tk.SEL_LAST)
-
-                if text_to_copy:
-                    self.root.clipboard_clear()
-                    self.root.clipboard_append(text_to_copy)
-                    try:
-                        p = subprocess.Popen(["pbcopy"], stdin=subprocess.PIPE, text=True)
-                        p.communicate(input=text_to_copy)
-                    except (OSError, subprocess.SubprocessError) as exc:
-                        logging.debug("pbcopy недоступен: %s", exc)
-            except (tk.TclError, AttributeError) as exc:
-                logging.debug("Ошибка вырезания в буфер macOS: %s", exc)
+            w.event_generate("<<Cut>>")
             return "break"
 
         # Выделить всё (⌘A)
@@ -33306,7 +33363,8 @@ class TTSApp:
                     "{part}/{num}/{volume}/{index}; {chapter}; {parts}; {range}; "
                     "{first_index}/{last_index}; {first_name}/{last_name}. "
                     "Обычное :N задаёт старт номера, :03d — ширину. Пусто — "
-                    "имя группы; при совпадении добавляется «Часть N»."
+                    "имя группы; при совпадении добавляется «Часть N». "
+                    "Это поле задаёт имя быстрого экспорта без набора целей."
                 ),
                 foreground=self.get_status_color("muted"),
                 wraplength=760,
@@ -34718,6 +34776,7 @@ class TTSApp:
             elif fmt == "m4b":
                 text = (
                     "Пусто — имя группы; при нескольких частях добавляется «Часть N». "
+                    "Общий шаблон быстрого экспорта не влияет на это поле. "
                     "Поля: {book}, {part}, {range}, {first_name}, {last_name}, {filename}."
                 )
             elif source_context:
@@ -35427,9 +35486,10 @@ class TTSApp:
                 "Профиль копирует параметры в цель при нажатии «Применить»; "
                 "последующее редактирование профиля цель не меняет. Для M4B "
                 "доступен совместимый AAC-профиль без эффектов, а каждый файл "
-                "группы становится главой. Поле «Шаблон имени файла» задаёт "
-                "имя каждого результата, в том числе при разборе M4B; поле "
-                "«Метки глав M4B» меняет названия глав, а пустое значение "
+                "группы становится главой. Поле «Шаблон имени файла» (для M4B — "
+                "«Имя файла части») задаёт имя результата; пустое «Имя файла части» "
+                "в цели M4B использует имя группы, не наследуя шаблон быстрого экспорта. "
+                "Поле «Метки глав M4B» меняет названия глав, а пустое значение "
                 "сохраняет исходные. Флажок N/T добавляет дополнительный номер "
                 "тома для сортировки в медиатеке."
             )
@@ -36685,7 +36745,8 @@ class TTSApp:
                 (
                     "Поля шаблона: {book}, {name}/{group}/{title}, {range}, "
                     "{part}, {parts}, {first_index}, {last_index}. Пусто — "
-                    "имя книги; при нескольких частях добавляется «Часть N»."
+                    "имя группы; при нескольких частях добавляется «Часть N». "
+                    "Это поле задаёт имя быстрого экспорта без набора целей."
                 ),
                 title="Поля шаблона",
                 wraplength=620,
@@ -38475,7 +38536,8 @@ class TTSApp:
 
     def get_audio_metadata(self, filepath):
         """Читает длительность, теги и извлекает обложку через ffprobe/ffmpeg"""
-        cmd = [get_ffprobe_path(), "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", filepath]
+        resolved_path = str(Path(filepath).resolve())
+        cmd = [get_ffprobe_path(), "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", resolved_path]
         try:
             startupinfo = None
             if platform.system() == "Windows":
@@ -38483,7 +38545,12 @@ class TTSApp:
                 startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
 
             # Декодируем вывод перед разбором JSON.
-            out = subprocess.check_output(cmd, startupinfo=startupinfo).decode('utf-8', errors='ignore')
+            out = subprocess.check_output(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                timeout=30,
+                startupinfo=startupinfo,
+            ).decode('utf-8', errors='ignore')
             data = json.loads(out)
 
             # MP3 обычно показывает теги на уровне контейнера, тогда как Ogg
@@ -38510,11 +38577,13 @@ class TTSApp:
                 cover_file = covers_dir / f"cover_{uuid.uuid4().hex}.jpg"
 
                 # Извлекаем 1 кадр обложки
-                ffmpeg_cmd = [get_ffmpeg_path(), "-y", "-i", filepath, "-an", "-vframes", "1", str(cover_file)]
+                ffmpeg_cmd = [get_ffmpeg_path(), "-nostdin", "-y", "-i", resolved_path, "-an", "-vframes", "1", str(cover_file)]
                 cover_result = subprocess.run(
                     ffmpeg_cmd,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    timeout=30,
                     startupinfo=startupinfo,
                 )
 
@@ -39115,7 +39184,7 @@ class TTSApp:
         temp_file = source_path.with_name(
             f".tags_{uuid.uuid4().hex}.tmp{source_path.suffix}"
         )
-        cmd = [get_ffmpeg_path(), "-y", "-i", str(source_path)]
+        cmd = [get_ffmpeg_path(), "-nostdin", "-y", "-i", str(source_path.resolve())]
 
         ext = source_path.suffix.lower()
         cover_supported = ext in {".mp3", ".m4a", ".m4b"}
@@ -39131,7 +39200,7 @@ class TTSApp:
                 "mjpeg" if ext == ".mp3" else _m4b_cover_codec(cov)
             )
             cmd.extend([
-                "-i", str(cov), "-map", "0:a:0", "-map", "1:v:0",
+                "-i", str(Path(cov).resolve()), "-map", "0:a:0", "-map", "1:v:0",
                 "-c:a", "copy", "-c:v", cover_codec,
                 "-disposition:v:0", "attached_pic",
                 "-metadata:s:v", "title=Album cover",
@@ -39305,7 +39374,9 @@ class TTSApp:
         if not isinstance(runtime_config, dict):
             runtime_config = {}
         normalized_targets = plan_output_targets(
-            [normalize_output_target(target) for target in targets],
+            [_normalize_export_output_target(
+                target, runtime_config.get("export_m4b_template", DEFAULT_EXPORT_M4B_TEMPLATE),
+            ) for target in targets],
             base_dir,
             legacy_single_dir=base_dir,
         )
@@ -40942,6 +41013,7 @@ class TTSApp:
                         m4b_bitrate=export_runtime_config[
                             "export_m4b_bitrate"
                         ],
+                        m4b_template=m4b_template,
                         m4b_max_duration_seconds=m4b_max_duration_seconds,
                         m4b_max_chapters=m4b_max_chapters,
                     ),
@@ -49558,6 +49630,7 @@ API Token нужен для создания новых речевых фраг�
 • В новых M4B язык текстовой дорожки глав совпадает с языком аудио; по умолчанию он русский. Запись языка меняет только метаданные готовой сборки. Уже созданные M4B автоматически не исправляются.
 • При новой сборке M4B время меток глав уточняется по длительности фактически обработанного звука с учётом пауз между главами. Это устраняет накопление сдвига при приблизительной длительности исходных MP3. Если уточнение недоступно, используются исходные длительности с предупреждением в журнале. Метки в контейнере округляются до миллисекунд; уже готовые M4B не переписываются автоматически.
 • При разбиении группы с автоматически созданным шаблоном {range} диапазон имени пересчитывается по главам каждой части. Ручное имя и имя физической подпапки сохраняются, а новые части получают локальные суффиксы.
+• В «Экспорте и сборке» пустое «Имя файла части» в цели M4B использует имя группы. Диапазон из самого имени группы сохраняется. При разбиении или совпадении имён пустая цель добавляет «Часть N». Заполненное поле задаёт собственный шаблон цели. Общий шаблон имени действует в быстром экспорте без набора целей.
 • Шаблон имени части M4B: при синтезе {book} означает поле «Название книги»; при пустом поле используется непустой общий альбом без переменных шаблона или имя входной папки. При экспорте {book} означает имя группы. {name}, {group}, {title} и {source_name} подставляют текущее имя группы. {source_title} подставляет её исходный Title, если он есть; {filename} подставляет физическое имя исходника без расширения. {part}, {num}, {volume} и {index} означают номер выходного тома, {parts} означает общее число томов книги. При экспорте {group_index} означает позицию исходной группы в общем порядке дерева, {file_index} означает номер первой главы части внутри этой группы. В синтезе M4B {group_index} означает номер группы или части итогового плана, {file_index} означает номер первой главы в этой части. При экспорте всей книги одной серии с нумерацией с 1 и одним томом на группу номера группы и тома совпадают; при разбиении экспортной группы, обработке разных книг или выборе части импортированной серии могут различаться. {chapter}, {first_index} и {first} означают номер первой главы части, {last_index} и {last} означают номер последней, {range} задаёт диапазон глав. {first_name} и {last_name} подставляют названия первого и последнего исходников, {chapter_count} показывает число глав в плане книги или экспортной группе. Также доступны {format}, {ext}, {profile} и {author}. {profile} подставляет сохранённое значение профиля цели; для текущих параметров это поле пусто. При именовании результатов синтеза {author} подставляет локального исполнителя группы; у отдельных TXT он пуст. При экспорте тома объединяются в серию по непустому альбому и эффективному исполнителю альбома; если последний не задан, используется исполнитель. Импортированные номера disc/track сохраняются и при выборе одного тома.
 • Если разные группы M4B при экспорте получают одинаковое имя, первый результат сохраняет его, а следующие получают первый свободный суффикс «Часть 2», «Часть 3» и далее в порядке дерева. Имена, занятые другими результатами текущего плана, пропускаются.
 • Шаблон меток глав M4B: пустое поле сохраняет текущие названия. {name}, {title} и {chapter_title} означают редактируемый Title главы, {source_title} означает исходный Title или метку главы, {filename} означает физическое имя исходного файла без расширения, а {source_name} подставляет сохранённое имя источника, которое в старых проектах виртуальных глав может отличаться от имени контейнера. {global_index} означает сквозной номер главы в книге, {volume_index} означает номер главы внутри текущего тома. В экспорте {group_index} означает позицию исходной группы в общем порядке дерева, {file_index} означает номер главы внутри этой группы; при разбиении её номер сохраняется. В синтезе M4B {group_index} означает номер группы или части итогового плана, {file_index} означает номер главы внутри этой части. {author} в метках глав использует локального исполнителя группы или общий тег исполнителя; явное пустое локальное значение очищает его. {index}, {chapter} и {num} обозначают тот же сквозной номер. {part} и {volume} означают номер текущего тома, {parts} показывает общее число томов, {chapter_count} показывает число глав книги, {volume_chapter_count} показывает число глав текущего тома. Сквозная нумерация продолжается между экспортными группами одной серии по правилу альбома и исполнителя выше. Также доступны {book}, {group}, {format}, {ext} и {profile}.
