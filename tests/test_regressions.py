@@ -1079,6 +1079,35 @@ class ClipboardNormalizationTests(unittest.TestCase):
             "/tmp/My Book.txt",
         )
 
+    def test_mac_copy_and_cut_use_the_widgets_unicode_clipboard(self):
+        app = object.__new__(studio.TTSApp)
+        app.root = mock.Mock()
+        widget = mock.Mock(spec=studio.ttk.Entry)
+        widget.selection_get.return_value = "Михаил Алексеев"
+        for key, action in (("с", "<<Copy>>"), ("ч", "<<Cut>>")):
+            with self.subTest(key=key), mock.patch.object(subprocess, "Popen") as popen:
+                event = mock.Mock(widget=widget, char=key, keycode=-1)
+                self.assertEqual(app._dispatch_mac_cmd(event), "break")
+                widget.event_generate.assert_called_once_with(action)
+                popen.assert_not_called()
+                widget.reset_mock()
+
+    def test_mac_paste_fallback_reads_utf8_with_a_non_utf8_parent_locale(self):
+        app = object.__new__(studio.TTSApp)
+        app.root = mock.Mock()
+        app.root.clipboard_get.side_effect = studio.tk.TclError
+        widget = mock.Mock(spec=studio.ttk.Entry)
+        widget.selection_present.return_value = False
+        text = "Михаил Алексеев"
+        with mock.patch.object(sys, "platform", "darwin"), \
+             mock.patch.dict(studio.os.environ, LC_ALL="C"), \
+             mock.patch.object(subprocess, "check_output", return_value=text) as pbpaste:
+            self.assertEqual(app._paste_clipboard_once(mock.Mock(widget=widget)), "break")
+            self.assertEqual(pbpaste.call_args.kwargs["encoding"], "utf-8")
+            self.assertEqual(pbpaste.call_args.kwargs["env"]["LC_ALL"], "en_US.UTF-8")
+            self.assertEqual(studio.os.environ["LC_ALL"], "C")
+        widget.insert.assert_called_once_with(studio.tk.INSERT, text)
+
     def test_physical_and_virtual_paste_callbacks_insert_only_once(self):
         class FakeText:
             def __init__(self):
@@ -17242,8 +17271,8 @@ class OutputPlanningUnitTests(unittest.TestCase):
 
         self.assertEqual([item["path"].name for item in planned], ["Book.m4b"])
 
-    def test_export_m4b_empty_target_inherits_current_global_template(self):
-        """Пустой шаблон цели наследует актуальное общее поле экспорта."""
+    def test_export_m4b_empty_target_uses_group_despite_global_template(self):
+        """Пустой шаблон цели задаёт имя группы независимо от общего поля."""
         group_id = "group"
         file_ids = ("chapter-1", "chapter-2")
         groups = {group_id: {"name": "Book", "merge": True, "pause": 0}}
@@ -17256,7 +17285,7 @@ class OutputPlanningUnitTests(unittest.TestCase):
             }
             for file_id in file_ids
         }
-        inherited_target = studio.OutputTarget(
+        empty_target = studio.OutputTarget(
             format="m4b",
             output_dir="/tmp/out",
             filename_template="",
@@ -17266,9 +17295,9 @@ class OutputPlanningUnitTests(unittest.TestCase):
             children,
             groups,
             files,
-            [inherited_target],
+            [empty_target],
             "/tmp/out",
-            m4b_template="{book}",
+            m4b_template="{book} Главы {range}",
             auto_split_long_m4b=False,
         )
         self.assertEqual([item["path"].name for item in planned], ["Book.m4b"])
@@ -17345,6 +17374,7 @@ class OutputPlanningUnitTests(unittest.TestCase):
                 format="m4b",
                 output_dir=tempdir,
                 bitrate="64k",
+                filename_template="{book} {range}",
                 max_duration_seconds=0,
             ).to_dict()
             calls = []

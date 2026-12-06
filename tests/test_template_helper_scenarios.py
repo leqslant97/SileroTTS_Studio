@@ -297,7 +297,7 @@ class TemplateHelperScenarioTests(unittest.TestCase):
         self.assertEqual([group["global_offset"] for group in data["chapter_groups"]], [0, 0, 0])
         self.assertEqual([group["chapter_count"] for group in data["chapter_groups"]], [2, 2, 1])
 
-    def test_global_m4b_helper_preserves_explicit_target_template_and_resolved_directories(self):
+    def test_global_m4b_helper_preserves_explicit_and_empty_target_templates_and_directories(self):
         app = self.export_app(selected=("g2",), counts=(5, 1))
         app.config["export_m4b_template"] = "Старое-{group_index}-{part}"
         app.export_targets = [
@@ -316,7 +316,7 @@ class TemplateHelperScenarioTests(unittest.TestCase):
         self.assertEqual(
             [Path(record["path"]).name for record in records],
             ["Свой-G1-V1.m4b", "Свой-G1-V2.m4b", "Свой-G1-V3.m4b", "Свой-G2-V4.m4b",
-             "Общий-G1-V1.m4b", "Общий-G1-V2.m4b", "Общий-G2-V3.m4b"],
+             "Том 1 Часть 1.m4b", "Том 1 Часть 2.m4b", "Том 2 Часть 3.m4b"],
         )
         self.assertEqual(
             {Path(record["path"]).parent for record in records if record["target"]["profile"] == "AAC-96"},
@@ -340,11 +340,11 @@ class TemplateHelperScenarioTests(unittest.TestCase):
 
     def test_global_m4b_preview_updates_when_actual_audio_duration_becomes_known(self):
         app = self.export_app(selected=("g2",), counts=(3, 1))
-        app.export_targets = [{"format": "m4b", "max_duration_seconds": 100, "filename_template": ""}]
+        template = "G{group_index}-V{part}-{parts}"
+        app.export_targets = [{"format": "m4b", "max_duration_seconds": 100, "filename_template": template}]
         for file in app.export_files.values():
             file["duration"] = 0
         initial = app._template_helper_export_preview_data("m4b")
-        template = "G{group_index}-V{part}-{parts}"
         self.assertEqual(
             studio.render_template_helper_preview("m4b_part", template, preview_data=initial, limit=None),
             ("G1-V1-2.m4b", "G2-V2-2.m4b"),
